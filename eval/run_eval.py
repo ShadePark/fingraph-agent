@@ -1,7 +1,8 @@
 """SPEC §9 평가 한 조합 실행. 저장소 루트에서 docs/eval_io.md의 CLI를 사용한다.
 
-접속 정보는 프로세스 환경변수로 받는다. FinGraph는 NEO4J_URI, NEO4J_USERNAME
-(또는 NEO4J_USER), NEO4J_PASSWORD를 사용한다. NEO4J_DATABASE는 선택 사항이다.
+접속 정보는 .env에서 읽는다(load_dotenv는 이 파일의 __main__ 진입점에서만 호출한다).
+FinGraph는 fingraph.db.graph.open_driver()로 Aura에 연결한다(NEO4J_URI·NEO4J_USERNAME·NEO4J_PASSWORD).
+문항마다 DB 연결과 Aura 드라이버를 새로 연다. Aura 연결이 잠깐 끊기면 그 문항만 error 줄이 되고 재실행으로 복구한다.
 """
 
 import argparse
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import psycopg
-from neo4j import GraphDatabase
+from dotenv import load_dotenv
 from pydantic import BaseModel, ValidationError
 
 from eval.baseline import PROMPT_VERSION as BASELINE_VERSION
@@ -22,7 +23,8 @@ from eval.baseline import run_baseline
 from eval.metrics import GOLD, RESULTS_DIR, load_results
 from fingraph.agent.graph import run_draft
 from fingraph.agent.nodes import Deps
-from fingraph.config import db_params, load_analysts, load_app_config, require_env
+from fingraph.config import db_params, load_analysts, load_app_config
+from fingraph.db.graph import open_driver
 from fingraph.embed.ollama_embed import OllamaEmbedder
 from fingraph.embed.search import VectorSearch
 from fingraph.kg.query import GraphSearch
@@ -72,11 +74,9 @@ def _evaluate(item: Question, pipeline: Pipeline, provider: Provider) -> dict[st
         conn = stack.enter_context(psycopg.connect(**db_params()))
         kg: KGRetriever = _no_kg
         if pipeline == "fingraph":
-            username = os.getenv("NEO4J_USERNAME") or require_env("NEO4J_USER")
-            driver = stack.enter_context(
-                GraphDatabase.driver(require_env("NEO4J_URI"), auth=(username, require_env("NEO4J_PASSWORD")))
-            )
-            kg = GraphSearch(stack.enter_context(driver.session(database=os.getenv("NEO4J_DATABASE") or None)))
+            # neo4j+s:// 기본 검증은 이 PC에서 실패한다. open_driver가 certifi CA로 검증한다(docs/troubleshooting.md).
+            driver = stack.enter_context(open_driver())
+            kg = GraphSearch(stack.enter_context(driver.session()))
 
         deps = Deps(
             conn=conn,
@@ -150,6 +150,23 @@ def _record(item: Question, pipeline: Pipeline, provider: Provider) -> dict[str,
     return {"id": item.id, **data, "error": None, "finished_at": datetime.now(KST).isoformat(timespec="seconds")}
 
 
+def _drop_broken_tail(path: Path) -> None:
+    """강제 종료로 마지막 줄이 잘렸으면 그 줄을 .bad로 옮긴다. 그 문항은 결과가 없는 것으로 보고 다시 돈다."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return
+    try:
+        json.loads(lines[-1])
+    except json.JSONDecodeError:
+        bad = path.with_suffix(path.suffix + ".bad")
+        with bad.open("a", encoding="utf-8") as f:
+            f.write(lines[-1] + "\n")
+        path.write_text("".join(line + "\n" for line in lines[:-1]), encoding="utf-8")
+        print(f"잘린 마지막 줄을 {bad.name}로 옮기고 해당 문항을 다시 실행합니다.", flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="FinGraph 2×2 평가 중 한 조합 실행")
     parser.add_argument("--pipeline", required=True, choices=["fingraph", "baseline"])
@@ -162,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(_safe_error(exc))
 
     path = RESULTS_DIR / f"{args.pipeline}_{MODEL_NAMES[args.provider]}.jsonl"
+    if path.exists():
+        _drop_broken_tail(path)
     previous = load_results(path) if path.exists() else {}
     pending = [q for q in items if q.id not in previous or previous[q.id]["error"] is not None]
     if not pending:
@@ -189,4 +208,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    load_dotenv()
     raise SystemExit(main())

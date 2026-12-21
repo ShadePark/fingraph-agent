@@ -3,12 +3,15 @@
 configs/*.yaml 로더, 필수 환경변수 확인, DB 접속 인자. 외부 입력이므로 경계에서 Pydantic으로 검증한다.
 """
 
+import logging
 import os
 from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+
+log = logging.getLogger(__name__)
 
 CONFIG_DIR = Path("configs")
 
@@ -113,6 +116,14 @@ def require_env(name: str) -> str:
     if not value:
         raise ConfigError(f"환경변수 {name} 없음 (.env 확인)")
     return value
+
+
+def warn_if_unset(name: str, effect: str) -> bool:
+    """선택 환경변수. 없으면 시작 시 이름과 영향만 경고로 남긴다(값은 로그에 넣지 않는다)."""
+    if os.environ.get(name, "").strip():
+        return True
+    log.warning("환경변수 %s 없음 → %s (.env 확인)", name, effect)
+    return False
 
 
 def db_params() -> dict[str, str]:

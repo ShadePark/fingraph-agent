@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from fingraph.config import ConfigError, load_analysts, load_app_config, require_env
+from fingraph.config import ConfigError, load_analysts, load_app_config, require_env, warn_if_unset
 
 pytestmark = pytest.mark.unit
 
@@ -75,3 +75,23 @@ def test_rejects_non_positive_daily_cap(tmp_path):
 
     with pytest.raises(ConfigError, match="daily_cap"):
         load_app_config(tmp_path)
+
+
+def test_warn_if_unset_logs_name_only_when_missing(monkeypatch, caplog):
+    monkeypatch.delenv("FINGRAPH_OPTIONAL_KEY", raising=False)
+
+    with caplog.at_level("WARNING", logger="fingraph.config"):
+        present = warn_if_unset("FINGRAPH_OPTIONAL_KEY", "live 생성 비활성")
+
+    assert present is False
+    assert "FINGRAPH_OPTIONAL_KEY" in caplog.text
+
+
+def test_warn_if_unset_is_silent_and_hides_value_when_set(monkeypatch, caplog):
+    monkeypatch.setenv("FINGRAPH_OPTIONAL_KEY", "s3cret-value")
+
+    with caplog.at_level("WARNING", logger="fingraph.config"):
+        present = warn_if_unset("FINGRAPH_OPTIONAL_KEY", "live 생성 비활성")
+
+    assert present is True
+    assert caplog.text == ""

@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from fingraph.config import db_params, load_analysts, load_app_config, require_env
+from fingraph.config import db_params, load_analysts, load_app_config, require_env, warn_if_unset
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +56,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.analysts = load_analysts()
     app.state.db_params = db_params()
     app.state.ollama_host = require_env("OLLAMA_HOST")
+    warn_if_unset("DEMO_ACCESS_CODE", "live 생성 요청은 모두 거부됨")
     yield
 
 

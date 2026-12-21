@@ -64,8 +64,11 @@ def main() -> None:
                 name, filed = conn.execute("SELECT report_nm, rcept_dt FROM disclosures WHERE rcept_no = %s",
                                            (r.rcept_no,)).fetchone()  # fmt: skip
                 text = html_text(client.document_html(r.rcept_no))[:MAX_CHARS]
-                out.append(RetrievedChunk(doc_id=r.rcept_no, source_type="dart", doc_name=name, doc_date=filed,
-                                          corp_code=corp_codes[0], text=text, is_synthetic=False))  # fmt: skip
+                chunk = RetrievedChunk(
+                    chunk_id=len(out) + 1, doc_id=r.rcept_no, source_type="dart", doc_name=name, doc_date=filed,
+                    corp_code=corp_codes[0], text=text, is_synthetic=False,
+                )  # fmt: skip
+                out.append(chunk)
             return out
 
         deps = Deps(conn=conn, llm=make_client(load_app_config(), args.provider), analysts=load_analysts(),

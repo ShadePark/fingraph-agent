@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from eval.metrics import TAG_FIELDS, hop2_auto, load_gold, score_numbers, tag_rows
-from eval.report_table import build_table
+from eval.report_table import build_table, report
 
 pytestmark = pytest.mark.unit
 
@@ -96,3 +96,19 @@ def test_percent_sign_in_margin_value_cells_is_formatting_only():
     md = MOCK_MD.replace("| 영업이익률 (%) | 46.6 | 76.3 | 79.7 |", "| 영업이익률 (%) | 46.6% | 76.3% | 79.7% |")
 
     assert score_numbers(md, GOLD["Q20"]) == (True, [])
+
+
+def test_report_adds_held_out_table_without_tuning_questions(tmp_path):
+    (tmp_path / "results").mkdir()
+    (tmp_path / "tags").mkdir()
+    write_tags(tmp_path / "tags" / "fingraph_bedrock.csv", [
+        {"id": "Q01", "number_ok": "1", "hop2": "해당 없음", "source_ok": "1"},
+        {"id": "Q20", "number_ok": "1", "hop2": "1", "source_ok": "1"},  # 튜닝 문항
+    ])  # fmt: skip
+
+    text = report(FIX / "gold_sample.jsonl", tmp_path / "results", tmp_path / "tags")
+
+    full, held_out, note = text.split("\n\n")
+    assert "| FinGraph + Claude | 2/2 | 1/1 | 2/2 |" in full
+    assert "| 조합 (N=1) |" in held_out and "| FinGraph + Claude | 1/1 | 해당 없음 | 1/1 |" in held_out
+    assert note.startswith("주: Q06·Q20은 프롬프트·Verifier 튜닝")

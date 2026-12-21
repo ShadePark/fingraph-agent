@@ -8,7 +8,7 @@ from conftest import is_test_db
 from pydantic import TypeAdapter
 
 from fingraph.db.repo import get_quarterly
-from fingraph.schemas import DraftResponse
+from fingraph.schemas import ChunkRetriever, DraftResponse, KGRetriever, RetrievedChunk
 
 pytestmark = pytest.mark.unit
 
@@ -57,3 +57,14 @@ def test_only_db_names_ending_with_test_are_allowed(name, ok):
 def test_get_quarterly_rejects_missing_as_of_instead_of_returning_empty():
     with pytest.raises(ValueError, match="as_of"):
         get_quarterly(None, "00164779", None)  # type: ignore[arg-type]
+
+
+def test_retriever_signatures_are_fixed():
+    assert list(inspect.signature(ChunkRetriever.__call__).parameters) == ["self", "query", "corp_codes", "as_of", "k"]
+    assert list(inspect.signature(KGRetriever.__call__).parameters) == ["self", "canonical_id", "as_of", "limit"]
+
+
+def test_retrieved_chunk_requires_doc_date_for_as_of_filter():
+    with pytest.raises(ValueError):
+        RetrievedChunk.model_validate({"doc_id": "x", "source_type": "memo", "doc_name": None, "corp_code": None,
+                                       "text": "t", "is_synthetic": True})  # fmt: skip

@@ -232,3 +232,13 @@ def test_table_numbers_without_unit_declaration_are_not_allowed(sk_ctx):
     ctx = VerifyContext(**{**sk_ctx.__dict__, "chunk_texts": (no_unit,)})
 
     assert [e.text for e in verify(draft(key="누계 영업이익은 181,487십억원이다."), ctx)] == ["181,487십억원"]
+
+
+def test_unitless_percent_column_counts_when_unit_declaration_includes_percent(sk_ctx):
+    # 같은 청크 254: 누계 영업이익 전년동기대비 547.3 (표 머리 "단위 : 백만원, %")
+    ctx = VerifyContext(**{**sk_ctx.__dict__, "chunk_texts": (SK_TABLE_CHUNK,)})
+    no_percent = VerifyContext(**{**sk_ctx.__dict__, "chunk_texts": (SK_TABLE_CHUNK.replace("백만원, %", "백만원"),)})
+    out = draft(key="누계 영업이익은 181,487십억원(YoY +547.3%)이다.")
+
+    assert verify(out, ctx) == []
+    assert [e.text for e in verify(out, no_percent)] == ["+547.3%"]

@@ -9,19 +9,29 @@ import pytest
 import requests
 
 from api.mock_service import MockDraftService
-from fingraph.schemas import DraftRequest, KGEdge, KGPath, RetrievedChunk, VerifierReport
+from fingraph.schemas import DraftRequest, KGEdge, KGPath, RetrievedChunk, VerifierError, VerifierReport
 from ui import api_client
 from ui.formatting import (
+    TOOLTIP_HAS_SOURCE,
     ReportSections,
     build_quarter_options,
+    build_sentence_evidences,
+    dart_viewer_url,
+    extract_draft_metadata,
     format_chunk_card_html,
     format_kg_path_html,
+    format_metadata_bar_html,
+    format_sentence_evidence_html,
     format_source_badges_html,
     format_text_html,
     format_verifier_badge,
+    highlight_numbers_html,
     is_mock_text,
     is_synthetic_source,
+    resolve_review_copy_text,
     split_report_sections,
+    table_to_csv,
+    table_to_tsv,
 )
 
 pytestmark = pytest.mark.unit
@@ -383,3 +393,196 @@ def test_streamlit_switching_scenario_after_live_generation_shows_selected_cache
     at.radio[0].set_value(1).run()
     assert not any("LIVE_SIGNAL_MARKER" in m.value for m in at.markdown)
     assert any("목표주가" in w.value for w in at.warning)
+
+
+def test_extract_draft_metadata_detects_prelim_final_basis_unit_and_synthetic():
+    draft = MockDraftService().list_drafts()[0]
+    meta_default = extract_draft_metadata(draft)
+    assert meta_default.filing_status == "잠정 (P)"
+    assert meta_default.basis == "연결 (CFS)"
+    assert meta_default.unit == "십억원"
+    assert meta_default.as_of == "2026-10-28"
+    assert meta_default.has_synthetic is False
+
+    syn_chunk = RetrievedChunk(
+        chunk_id=1,
+        doc_id="SYN_001.md",
+        source_type="memo",
+        doc_name="가상 메모",
+        doc_date=date(2026, 10, 20),
+        corp_code="00164779",
+        text="HBM 출하 확대",
+        is_synthetic=True,
+    )
+    ofs_final_draft = draft.model_copy(
+        update={
+            "output_md": draft.output_md.replace("3Q26P", "3Q26").replace(
+                "접수번호 20261028800036)", "접수번호 20261028800036, 별도 기준)"
+            )
+        }
+    )
+    meta_ofs = extract_draft_metadata(ofs_final_draft, chunks=[syn_chunk])
+    assert meta_ofs.filing_status == "확정 (F)"
+    assert meta_ofs.basis == "별도 (OFS)"
+    assert meta_ofs.has_synthetic is True
+
+    bar_html = format_metadata_bar_html(meta_ofs)
+    assert "확정 (F)" in bar_html
+    assert "별도 (OFS)" in bar_html
+    assert "가상 메모 포함" in bar_html
+
+
+def test_highlight_numbers_html_bolds_financial_numbers_only_and_escapes_html():
+    text = "HBM4 3Q26 매출은 104,615십억원(+31.9%, +3.3%p) <script>x</script>"
+
+    rendered = highlight_numbers_html(text)
+
+    assert "<strong>104,615십억원</strong>" in rendered
+    assert "<strong>+31.9%</strong>" in rendered
+    assert "<strong>+3.3%p</strong>" in rendered
+    assert "<strong>4</strong>" not in rendered
+    assert "<strong>3Q26</strong>" not in rendered
+    assert "<script>" not in rendered
+
+
+def test_dart_viewer_url_validates_14_digit_rcept_no():
+    assert dart_viewer_url("20261028800036") == "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20261028800036"
+    assert dart_viewer_url("SYN_001.md") is None
+
+
+def test_sentence_evidences_only_mark_number_match_when_verifier_passed_and_include_source_tooltip():
+    draft = MockDraftService().list_drafts()[0]
+    chunk = RetrievedChunk(
+        chunk_id=10,
+        doc_id="20261028800036",
+        source_type="dart",
+        doc_name="잠정실적 공시",
+        doc_date=date(2026, 10, 28),
+        corp_code="00164779",
+        text="영업이익 83,334십억원으로 37.6% 증가",
+        is_synthetic=False,
+    )
+    items = build_sentence_evidences(draft, chunks=[chunk])
+    by_label = {item.label: item for item in items}
+
+    # Signal: Verifier가 통과시킨 숫자 포함 → "수치 일치" + "출처 있음"
+    signal_labels = [p.label for p in by_label["Signal"].statuses]
+    assert "수치 일치" in signal_labels
+    assert "출처 있음" in signal_labels
+    source_pill = next(p for p in by_label["Signal"].statuses if p.label == "출처 있음")
+    assert source_pill.tooltip == TOOLTIP_HAS_SOURCE
+    assert "맞다는 뜻은 아닙니다" in source_pill.tooltip
+
+    # Key: 숫자 없음 → "수치 일치" 미부착, "출처 있음" + "해석 검토 필요"
+    key_labels = [p.label for p in by_label["Key"].statuses]
+    assert "수치 일치" not in key_labels
+    assert "출처 있음" in key_labels
+    assert "해석 검토 필요" in key_labels
+
+    # HTML에 스니펫 날짜·인용 숫자 굵게·DART 링크·툴팁 포함
+    key_html = format_sentence_evidence_html(by_label["Key"])
+    assert "2026-10-28" in key_html
+    assert "<strong>83,334십억원</strong>" in key_html
+    assert "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20261028800036" in key_html
+    assert 'title="' in key_html
+
+    # Baseline(verifier_report=None) 및 Verifier 수치 오류 발생 시에는 "수치 일치"를 붙이지 않는다
+    baseline_draft = draft.model_copy(update={"pipeline": "baseline", "verifier_report": None})
+    baseline_signal = build_sentence_evidences(baseline_draft)[0]
+    assert "수치 일치" not in [p.label for p in baseline_signal.statuses]
+
+    err_report = VerifierReport(
+        detected=1,
+        corrected=0,
+        attempts=3,
+        final_status="warning",
+        errors=[VerifierError(rule="number", field="signal", text="83,334십억원", detail="불일치")],
+    )
+    err_draft = draft.model_copy(update={"verifier_report": err_report})
+    err_signal = build_sentence_evidences(err_draft)[0]
+    assert "수치 일치" not in [p.label for p in err_signal.statuses]
+    assert "수치 확인 필요" in [p.label for p in err_signal.statuses]
+
+
+def test_table_to_tsv_and_csv_preserve_numbers_verbatim():
+    draft = MockDraftService().list_drafts()[0]
+    table_md = split_report_sections(draft.output_md).table_md
+
+    tsv = table_to_tsv(table_md)
+    csv_out = table_to_csv(table_md)
+
+    assert "구분\t3Q25\t2Q26\t3Q26P\tQoQ\tYoY" in tsv
+    assert "영업이익\t11,383\t60,543\t83,334\t37.6%\t632.1%" in tsv
+    assert "영업이익률 (%)\t46.6\t76.3\t79.7\t3.3%p\t33.1%p" in tsv
+    assert csv_out.startswith("\ufeff")
+    assert '"11,383"' in csv_out
+    assert '"83,334"' in csv_out
+
+
+def test_resolve_review_copy_text_uses_edited_text_and_falls_back_to_original_when_empty():
+    original = "# 원문 코멘트"
+
+    text_empty, edited_empty = resolve_review_copy_text(original, "")
+    text_blank, edited_blank = resolve_review_copy_text(original, "   \n ")
+    text_edited, edited_flag = resolve_review_copy_text(original, "  검수자가 수정한 코멘트  ")
+
+    assert (text_empty, edited_empty) == (original, False)
+    assert (text_blank, edited_blank) == (original, False)
+    assert (text_edited, edited_flag) == ("검수자가 수정한 코멘트", True)
+
+
+def test_streamlit_review_ux_renders_metadata_exports_evidence_and_edited_copy(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    draft = MockDraftService().list_drafts()[0]
+    chunk = RetrievedChunk(
+        chunk_id=1,
+        doc_id="20261028800036",
+        source_type="dart",
+        doc_name="잠정실적 공시",
+        doc_date=date(2026, 10, 28),
+        corp_code="00164779",
+        text="영업이익 83,334십억원 기록",
+        is_synthetic=False,
+    )
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def list_analysts(self):
+            return (
+                api_client.AnalystOption(
+                    analyst_id="memory",
+                    coverage=("000660",),
+                    focus_kpis=("HBM",),
+                    disclaimer="면책",
+                ),
+            )
+
+        def list_drafts(self):
+            return (draft,)
+
+        def get_draft(self, draft_id: UUID):
+            return draft
+
+        def get_evidence(self, draft_id: UUID):
+            return api_client.DraftEvidence(chunks=(chunk,), kg_paths=())
+
+    monkeypatch.setattr(api_client, "FinGraphApiClient", FakeClient)
+
+    app_path = Path(__file__).resolve().parent.parent / "ui" / "app.py"
+    at = AppTest.from_file(app_path, default_timeout=10).run()
+
+    assert len(at.exception) == 0
+    assert any("draft-metadata-bar" in m.value and "잠정 (P)" in m.value for m in at.markdown)
+    assert any("dart.fss.or.kr/dsaf001/main.do?rcpNo=20261028800036" in m.value for m in at.markdown)
+    assert [t.label for t in at.tabs] == ["문장별 근거 (4)", "검색 청크 (1)", "KG 2-hop 경로 (0)"]
+    assert any("83,334\t37.6%" in c.value for c in at.code)
+    # 수정 전에는 생성 원문을 복사 대상으로 표시
+    assert any(draft.output_md.strip() == c.value.strip() for c in at.code)
+
+    # 검수자가 텍스트를 수정하면 원문이 아니라 수정본을 복사 대상으로 전환
+    at.text_area[0].input("검수자가 직접 고친 최종 코멘트").run()
+    assert any(c.value == "검수자가 직접 고친 최종 코멘트" for c in at.code)
+    assert any("복사 대상: 검수자 수정본" in cap.value for cap in at.caption)

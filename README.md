@@ -9,3 +9,20 @@ OpenDART 공개 공시로 반도체 종목의 실적 코멘트 초안을 만드�
 ## 테스트 데이터
 
 - `tests/fixtures/`는 OpenDART 공개 공시 원문(잠정실적 HTML)과 API 응답(재무 JSON, 손익 행만 남김)을 그대로 쓴다.
+
+## 로컬 실행 (Windows, Git Bash 기준)
+
+```bash
+cp .env.example .env                     # 값은 직접 채운다. .env는 커밋하지 않는다
+docker compose up -d --build             # postgres(pgvector), ollama(bge-m3), api(:8000)
+PYTHONPATH=src python -m fingraph.ingest.dart_ingest --from-year 2024 --end 2026-12-21   # DART 적재
+
+# Streamlit용 FastAPI는 8011로 따로 띄운다 (Docker api가 8000을 쓰고, Docker 이미지에는 mock 초안 파일이 없다)
+PYTHONPATH=src python -m uvicorn api.main:app --port 8011
+
+# Windows에서는 PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python이 필요하다
+API_BASE_URL=http://localhost:8011 PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python PYTHONPATH="src;." \
+  python -m streamlit run ui/app.py
+```
+
+테스트: `pytest`(단위), `pytest -m integration`(DB 필요). 테스트는 `fingraph_test` DB만 쓴다.

@@ -1,4 +1,4 @@
-"""FastAPI 진입점. Phase 1은 /health만 둔다."""
+"""FastAPI 진입점. /health와 mock 기반 초안·피드백 라우터를 연결한다."""
 
 import logging
 from collections.abc import AsyncIterator
@@ -10,6 +10,8 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from api.mock_service import MockDraftService
+from api.router import router as drafts_router
 from fingraph.config import db_params, load_analysts, load_app_config, require_env, warn_if_unset
 
 log = logging.getLogger(__name__)
@@ -54,6 +56,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     load_dotenv()
     app.state.config = load_app_config()
     app.state.analysts = load_analysts()
+    app.state.mock_service = MockDraftService()
     app.state.db_params = db_params()
     app.state.ollama_host = require_env("OLLAMA_HOST")
     warn_if_unset("DEMO_ACCESS_CODE", "live 생성 요청은 모두 거부됨")
@@ -61,6 +64,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="FinGraph-Agent", lifespan=lifespan)
+app.include_router(drafts_router)
 
 
 @app.get("/health")

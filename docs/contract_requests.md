@@ -17,3 +17,4 @@ Claude는 작업을 시작할 때마다 이 파일부터 읽고 `대기` 요청�
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-21 | Antigravity | pyproject.toml | dependencies에 `streamlit` 추가 | Streamlit UI(`ui/app.py`) 실행 및 배포 의존성 반영 | 반영 (c4a8e32) |
 | 2026-12-21 | Antigravity | configs/app.yaml, src/fingraph/config.py | `demo.daily_cap` 설정 항목 추가 및 `AppConfig` 반영 | SPEC 11장·GEMINI.md 규칙상 live 일일 상한을 코드에 하드코딩하지 않고 `configs/app.yaml`에서 읽기 위함 | 반영 (c4a8e32, daily_cap=20) |
+| 2026-12-21 | Antigravity | .env.example, docker-compose.yml | `DEMO_ACCESS_CODE` 환경변수 키 추가 및 api 서비스 전달 | live 생성 인증(`X-Access-Code`) 설정 누락 방지 | 반영 (5dca92e, 값이 없으면 api 시작 시 경고) |

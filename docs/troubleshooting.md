@@ -37,3 +37,9 @@
 - 원인: 이 개발 PC의 Windows 인증서 저장소에 Aura 서버 인증서 발급자(SSL Corporation)의 루트가 없어 TLS 검증이 실패했다. certifi CA 묶음으로는 같은 인증서가 검증됐다.
 - 해결: `src/fingraph/db/graph.py` open_driver가 neo4j+s://를 neo4j:// + encrypted + TrustCustomCAs(certifi)로 바꿔 연결한다(검증은 끄지 않음). 해결 커밋 e48fb2d.
 - 결과: Neo4j 5.27-aura 접속, 승인 트리플 6건 적재(노드 9·관계 6, 재적재 후 동일), 실제 2-hop 조회 경로 수가 고정 정답과 20/20 일치.
+
+### 2026-12-21 평가 재개 시 마지막 결과와 다음 문항이 한 줄에 붙음 (Phase 5)
+- 문제: 개행 없이 끝난 Q01 결과 뒤에 Q02를 기록하자 eval.metrics.load_results가 JSONDecodeError: Extra data로 실패했다.
+- 원인: 기존 파일의 마지막 줄이 개행으로 끝난다고 가정하고 새 JSON을 바로 덧붙였다.
+- 해결: 마지막 바이트가 개행이 아니면 구분용 개행을 먼저 추가하고 문항마다 저장을 완료한다 (이 기록과 같은 커밋).
+- 결과: 임시 파일에서 Q01을 유지하고 나머지 19건만 모의 실행해 20건을 다시 읽었다. 네 조합에서 실패 문항만 재시도하는 동작도 확인했다.

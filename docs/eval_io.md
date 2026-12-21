@@ -52,6 +52,7 @@ result = run_baseline(deps, analyst_id, stock_code, fy, q, as_of)
 - 두 함수 모두 같은 `Deps`(DB 연결, LLM, analysts, `retrieve_chunks`, `retrieve_kg`)를 받는다. Baseline은 `retrieve_kg`를 쓰지 않는다.
 - 돌려주는 dict에서 결과 파일에 쓰는 키: `draft_id`, `model_id`, `as_of`, `output_md`, `output`(FinGraph만, DraftOutput), `report`(FinGraph만, VerifierReport).
 - `retrieval`·`latency_ms`는 `drafts`에 저장되므로 run_eval이 `draft_id`로 조회해 결과 줄에 옮긴다.
+  `retrieval` = `{query, filings, chunks(본문 제외), kg_paths: [[s, rel, t, s, rel, t, is_synthetic]], kg_evidence: [KGPath]}`.
 
 ## 4. 출력: `eval/results/{pipeline}_{model}.jsonl`
 

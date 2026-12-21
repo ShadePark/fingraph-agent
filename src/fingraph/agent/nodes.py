@@ -220,13 +220,20 @@ def render(state: DraftState, deps: Deps) -> DraftState:
 
 
 def _retrieval_record(state: DraftState) -> dict[str, Any]:
-    """평가(SPEC 9.3 출처 일치·2-hop 반영) 판정용으로 이번 실행에 주입한 자료를 남긴다."""
+    """평가(SPEC 9.3 출처 일치·2-hop 반영)와 근거 화면용으로 이번 실행에 주입한 자료를 남긴다.
+
+    - chunks: 청크 메타데이터(본문은 chunks 테이블에서 chunk_id로 다시 읽는다)
+    - kg_paths: [source, rel, target, source, rel, target, is_synthetic] (평가용. 마지막 값: 관계 중 가상 포함)
+    - kg_evidence: 경로별 관계 2개 전체(근거 문장·출처 문서·날짜·가상 여부)
+    """
+    paths = state["kg_paths"]
     return {
         "query": state["query"],
         "filings": sorted(state["filings"]),
         "chunks": [c.model_dump(mode="json", exclude={"text"}) for c in state["chunks"]],
-        "kg_paths": [[p.edges[0].source, p.edges[0].relation, p.edges[0].target,
-                      p.edges[1].source, p.edges[1].relation, p.edges[1].target] for p in state["kg_paths"]],
+        "kg_paths": [[*(x for e in p.edges for x in (e.source, e.relation, e.target)),
+                      any(e.is_synthetic for e in p.edges)] for p in paths],
+        "kg_evidence": [p.model_dump(mode="json") for p in paths],
     }  # fmt: skip
 
 

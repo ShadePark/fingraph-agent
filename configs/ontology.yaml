@@ -1,0 +1,2 @@
+classes: [Company, Product, Process, Customer, Event]
+relations: [SUPPLIES_TO, COMPETES_WITH, AFFECTS]

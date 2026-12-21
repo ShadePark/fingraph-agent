@@ -4,6 +4,10 @@
 FastAPI를 HTTP로만 호출하며, 서버가 꺼져 있으면 오류 안내를 보여준다.
 """
 
+from collections.abc import MutableMapping
+from typing import Any
+from uuid import UUID
+
 import streamlit as st
 
 from fingraph.schemas import DraftRequest, DraftResponse, FeedbackRequest
@@ -88,14 +92,30 @@ def _render_selection(
     return analyst_id, stock_code, fy, q, selected_preset
 
 
+def resolve_active_live_draft(
+    state: MutableMapping[str, Any],
+    selection_key: tuple[str, str, int, int, UUID | None],
+) -> DraftResponse | None:
+    """현재 선택(캐시 시나리오 draft_id 포함)과 일치하는 실시간 결과만 유지하고, 다르면 해제한다."""
+    cached_live = state.get(_LIVE_RESULT_KEY)
+    if cached_live is None:
+        return None
+    if cached_live[0] == selection_key:
+        return cached_live[1]
+    state.pop(_LIVE_RESULT_KEY, None)
+    return None
+
+
 def _render_live_controls(
     client: FinGraphApiClient,
     analyst_id: str,
     stock_code: str,
     fy: int,
     q: int,
+    selected_preset: DraftResponse | None,
 ) -> DraftResponse | None:
-    selection_key = (analyst_id, stock_code, fy, q)
+    preset_id = selected_preset.draft_id if selected_preset is not None else None
+    selection_key = (analyst_id, stock_code, fy, q, preset_id)
     col_code, col_btn = st.columns([3, 1])
     with col_code:
         access_code = st.text_input(
@@ -125,10 +145,7 @@ def _render_live_controls(
                     st.session_state[_LIVE_RESULT_KEY] = (selection_key, live_draft)
                     st.success("실시간 초안 생성을 완료했습니다.")
 
-    cached_live = st.session_state.get(_LIVE_RESULT_KEY)
-    if cached_live is not None and cached_live[0] == selection_key:
-        return cached_live[1]
-    return None
+    return resolve_active_live_draft(st.session_state, selection_key)
 
 
 def _render_draft_section(draft: DraftResponse) -> None:
@@ -279,7 +296,7 @@ def main() -> None:
         st.stop()
 
     analyst_id, stock_code, fy, q, selected_preset = _render_selection(analysts, all_drafts)
-    live_draft = _render_live_controls(client, analyst_id, stock_code, fy, q)
+    live_draft = _render_live_controls(client, analyst_id, stock_code, fy, q, selected_preset)
     st.divider()
 
     draft: DraftResponse | None = live_draft

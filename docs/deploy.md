@@ -1,10 +1,10 @@
 # FinGraph-Agent EC2 배포 가이드 (Phase 7)
 
-이 문서는 작은 Ubuntu EC2 인스턴스(`t3.small`)에서 **Ollama 없이 Amazon Bedrock + Neo4j Aura** 조합으로 FinGraph-Agent를 운영하는 절차를 정리한다.
+이 문서는 Ubuntu EC2 인스턴스(`t3.medium` + 스왑 4GB, SPEC 12)에서 **임베딩 전용 Ollama(`bge-m3`) + 생성 Amazon Bedrock + Neo4j Aura** 조합으로 FinGraph-Agent를 운영하는 절차를 정리한다.
 
 - **운영 원칙**
   - **AWS 자격증명:** `.env`에 `AWS_ACCESS_KEY_ID`·`AWS_SECRET_ACCESS_KEY`를 넣지 않고 **EC2 IAM 역할**만 사용한다.
-  - **LLM:** EC2에서 Ollama를 실행하지 않으며 `configs/app.yaml`의 `llm.provider: bedrock`만 사용한다.
+  - **LLM 및 임베딩:** 초안 생성 LLM은 `configs/app.yaml`의 `llm.provider: bedrock`만 사용한다. EC2의 Ollama 컨테이너는 실제 검색기(`VectorSearch(conn, OllamaEmbedder())`) 질의 임베딩을 위한 **`bge-m3`만** 내려받으며, 로컬 생성 모델(`qwen2.5:7b`)은 받지 않는다.
   - **지식그래프:** 외부 **Neo4j Aura Free** 인스턴스에 접속한다.
   - **과금·접근 보호:** `DEMO_ACCESS_CODE` 헤더 검증과 `configs/app.yaml`의 `demo.daily_cap: 20` 일일 상한을 운영에서도 그대로 유지한다.
   - **포트 정리:** 외부는 HTTP **`80`**(Streamlit `80:8501`)만 공개하고, `8501`·`8000`·`5432`는 외부에 열지 않는다.
@@ -49,7 +49,7 @@ AWS 콘솔 → **IAM > 역할(Roles) > 역할 만들기** → 신뢰할 수 있�
 
 ### 1-2. EC2 인스턴스 사양 및 필수 고급 설정
 - **AMI:** Ubuntu Server 24.04 LTS (64-bit x86)
-- **인스턴스 유형:** `t3.small` (2 vCPU, 2 GiB RAM — Ollama를 돌리지 않으므로 PostgreSQL + FastAPI + Streamlit에 충분, 스왑 2GB 병행)
+- **인스턴스 유형:** `t3.medium` (2 vCPU, 4 GiB RAM — PostgreSQL + `bge-m3` 전용 Ollama + FastAPI + Streamlit 운영 기준, 스왑 4GB 병행)
 - **스토리지:** EBS `gp3` 20 GiB
 - **키 페어:** SSH 접속용 `.pem` 생성 (로컬 보관, 저장소 커밋 금지)
 - **고급 세부 정보 (필수):**
@@ -82,7 +82,7 @@ git clone <저장소-URL> /opt/fingraph-agent
 cd /opt/fingraph-agent
 bash deploy/ec2_bootstrap.sh
 ```
-`docker` 그룹 적용을 위해 SSH 세션을 한 번 끊고 다시 접속한다.
+`deploy/ec2_bootstrap.sh`는 4GB 스왑파일, Docker Engine + Compose 플러그인, 공식 PGP 서명 검증을 거친 AWS CLI v2를 설치한다. `docker` 그룹 적용을 위해 SSH 세션을 한 번 끊고 다시 접속한다.
 
 ### 3-2. 운영 `.env` 작성 (비밀값 커밋 금지 · AWS 액세스 키 미기재)
 ```bash
@@ -105,12 +105,12 @@ docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml up -d --b
 
 정상 기동 확인:
 ```bash
-# 실행 중인 컨테이너 확인 (postgres, api, ui만 뜨고 ollama는 뜨지 않아야 함)
+# 실행 중인 컨테이너 확인 (postgres, ollama(bge-m3 전용), api, ui 기동; ollama-pull은 bge-m3 수신 후 종료)
 docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml ps
 
 # FastAPI 헬스체크 (EC2 내부 127.0.0.1:8000)
 curl -s http://127.0.0.1:8000/health
-# 기대 응답: {"status":"ok","db":"ok","ollama":"미설정","neo4j":"미설정"}
+# 기대 응답: {"status":"ok","db":"ok","ollama":"ok","neo4j":"미설정"}
 ```
 브라우저에서 `http://<EC2-퍼블릭-IP>`(포트 80, `:8501` 없음)로 접속해 화면이 열리는지 확인한다.
 
@@ -137,7 +137,7 @@ curl -s http://127.0.0.1:8000/health
 ## 5. AWS Budgets 알림 설정
 
 1. AWS 콘솔 → **Billing and Cost Management > Budgets > 예산 생성**.
-2. **비용 예산(Cost budget)** 선택 → 월별 예산(예: `$15` 또는 `$20`) 설정.
+2. **비용 예산(Cost budget)** 선택 → 월별 예산(예: `$15` 또는 `$25`) 설정.
 3. 알림 임계치 추가:
    - 실제 비용 `80%` 도달 시 이메일 알림
    - 예측 비용 `100%` 도달 시 이메일 알림
@@ -158,7 +158,7 @@ curl -s http://127.0.0.1:8000/health
   aws ec2 start-instances --instance-ids <INSTANCE_ID>
   ```
 - **재시작 시 주의사항:**
-  - `deploy/docker-compose.prod.yml`에 `restart: unless-stopped`가 설정되어 있어 인스턴스를 다시 켜면 `postgres`·`api`·`ui` 컨테이너가 자동으로 올라온다.
+  - `deploy/docker-compose.prod.yml`에 `restart: unless-stopped`가 설정되어 있어 인스턴스를 다시 켜면 `postgres`·`ollama`·`api`·`ui` 컨테이너가 자동으로 올라온다.
   - 탄력적 IP(EIP)를 쓰지 않으면 중지 후 재시작할 때마다 퍼블릭 IP가 바뀐다. 반대로 **EIP를 할당해 두고 인스턴스를 중지하면 미연결 EIP 요금(시간당 약 $0.005)이 계속 과금**되므로, 데모 용도라면 EIP 없이 동적 퍼블릭 IP를 쓰는 편이 저렴하다.
 
 ### 6-2. 예상 월 비용 (참고용 · 서울 리전 `ap-northeast-2` On-Demand 기준)
@@ -167,10 +167,10 @@ curl -s http://127.0.0.1:8000/health
 
 | 항목 | 단가(참고) | 24시간 상시 가동 (730h/월) | 미사용 시 중지 (일 2h · 60h/월) | 비고 |
 | :--- | :--- | ---: | ---: | :--- |
-| EC2 `t3.small` | 약 $0.026 / 시간 | 약 $19.0 | 약 $1.6 | 중지(Stop) 중에는 $0 |
+| EC2 `t3.medium` | 약 $0.052 / 시간 | 약 $38.0 | 약 $3.1 | 중지(Stop) 중에는 $0 |
 | 퍼블릭 IPv4 | $0.005 / 시간 | 약 $3.7 | 약 $0.3 | EIP 미사용 기준, 중지 중 $0 |
 | EBS `gp3` 20 GiB | 약 $0.091 / GiB·월 | 약 $1.8 | 약 $1.8 | 중지 중에도 스토리지 과금 유지 |
 | S3 백업 (< 1 GiB) | 약 $0.025 / GiB·월 | < $0.1 | < $0.1 | 초안 SQL 덤프 소용량 |
 | Neo4j Aura Free | 무료 티어 | $0.0 | $0.0 | 24시간 Heartbeat로 정지 방지 |
 | Amazon Bedrock | 종량제 (`daily_cap: 20`) | 사용량 비례 | 사용량 비례 | 캐시 조회는 $0, 실시간 생성 시만 과금 |
-| **예상 합계 (Bedrock 제외)** | | **약 $24.6 / 월** | **약 $3.8 / 월** | 시연 외 시간 중지 시 약 85% 절감 |
+| **예상 합계 (Bedrock 제외)** | | **약 $43.6 / 월** | **약 $5.3 / 월** | 시연 외 시간 중지 시 약 88% 절감 |

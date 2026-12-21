@@ -116,21 +116,21 @@ $env:API_BASE_URL="http://127.0.0.1:8011"
 .venv\Scripts\python -m pytest -m integration    # 통합 테스트 (fingraph_test DB 전용)
 ```
 
-### 2. EC2 운영 배포 (Ubuntu `t3.small` · Bedrock 전용 + Neo4j Aura)
+### 2. EC2 운영 배포 (Ubuntu `t3.medium` · 임베딩 Ollama `bge-m3` + 생성 Bedrock + Neo4j Aura)
 
-EC2에서는 메모리 절감을 위해 Ollama를 띄우지 않고 Amazon Bedrock만 사용하며, AWS 자격증명은 `.env`가 아닌 **EC2 IAM 역할(IMDSv2 hop limit = 2)**로 받습니다. 외부는 포트 `80`(Streamlit `80:8501`)만 공개합니다.
+EC2에서는 질의 임베딩용 Ollama(`bge-m3`만 수신, Qwen은 받지 않음)와 Amazon Bedrock(초안 생성)을 함께 사용하며, AWS 자격증명은 `.env`가 아닌 **EC2 IAM 역할(IMDSv2 hop limit = 2)**로 받습니다. 외부는 포트 `80`(Streamlit `80:8501`)만 공개합니다.
 
 ```bash
-# 1) 초기 설치 (Docker Engine · Compose · AWS CLI v2 · 2GB 스왑)
+# 1) 초기 설치 (Docker Engine · Compose · AWS CLI v2(PGP 검증) · 4GB 스왑)
 bash deploy/ec2_bootstrap.sh
 
 # 2) 운영 .env 작성 (AWS 액세스 키 미기재, DEMO_ACCESS_CODE·AWS_REGION·Neo4j Aura·DB 값 입력)
 cp deploy/env.prod.example .env && chmod 600 .env
 
-# 3) 운영 override로 기동 (postgres · api · ui만 실행, ollama 비활성화)
+# 3) 운영 override로 기동 (postgres · ollama(bge-m3) · api · ui 실행)
 docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml up -d --build
 
-# 4) 내부 헬스체크 확인
+# 4) 내부 헬스체크 확인 (db: ok, ollama: ok)
 curl -s http://127.0.0.1:8000/health
 ```
 

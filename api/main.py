@@ -1,7 +1,6 @@
 """FastAPI 진입점. Phase 1은 /health만 둔다."""
 
 import logging
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -11,7 +10,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from fingraph.config import load_analysts, load_app_config, require_env
+from fingraph.config import db_params, load_analysts, load_app_config, require_env
 
 log = logging.getLogger(__name__)
 
@@ -19,16 +18,6 @@ TIMEOUT_S = 3
 OK = "ok"
 ERROR = "error"
 NOT_CONFIGURED = "미설정"  # Neo4j Aura는 Phase 3에서 연결
-
-
-def db_params() -> dict[str, str]:
-    """비밀번호를 URL에 넣지 않고 인자로 넘긴다(특수문자 이스케이프 문제 없음)."""
-    return {
-        "host": os.environ.get("POSTGRES_HOST", "localhost"),
-        "user": require_env("POSTGRES_USER"),
-        "password": require_env("POSTGRES_PASSWORD"),
-        "dbname": require_env("POSTGRES_DB"),
-    }
 
 
 def check_db(params: dict[str, str]) -> str:

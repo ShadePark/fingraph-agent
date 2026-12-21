@@ -10,6 +10,12 @@
 - 값이 없으면 "미기재"로 두고 사용자에게 알린다.
 - Phase 시작 전 할 일 3줄 요약, 끝나면 테스트 실행 결과를 보여주고 커밋한다.
 
+## 병렬 작업 (Codex=knowledge `AGENTS.md`, Antigravity=ui·api `GEMINI.md`)
+- **작업을 시작할 때마다 `docs/contract_requests.md`를 먼저 읽고** `대기` 요청을 처리한 뒤 상태를 `반영 (커밋 해시)` 또는 `거절 (이유)`로 바꾼다.
+- 계약 파일 6개는 Claude만 고친다: `src/fingraph/db/repo.py`(get_quarterly 시그니처), `src/fingraph/llm/llm_client.py`, `src/fingraph/schemas.py`, `tests/fixtures/mock_response.json`, `src/fingraph/db/schema.sql`, `src/fingraph/config.py`. 바꾸면 `tests/test_contracts.py`도 맞춘다.
+- pytest는 `fingraph_test` DB만 쓴다(`tests/conftest.py`가 이름이 `_test`로 끝나지 않으면 멈춘다).
+- **머지 규칙**: 다른 브랜치를 머지하기 전에 diff를 리뷰한다. knowledge 브랜치는 `rag-pipeline-reviewer`, ui·api 브랜치는 `python-reviewer`. 머지 후 전체 pytest(`pytest`와 `pytest -m integration`)가 통과해야 다음 단계로 간다.
+
 ## 금융 도메인 불변식 (커밋 전마다 점검)
 커밋 전에 바뀐 코드에 대해 아래 5가지를 확인하고, 커밋 메시지 본문에 "불변식 5/5 확인" 또는 걸린 항목을 적는다.
 1. **CFS/OFS 혼용 금지**: 한 계산(특히 4분기 = 연간 − 3분기 누적) 안에서 연결과 별도가 섞이지 않는다. 별도를 쓰면 `basis`와 출처 줄에 "별도 기준"이 남는다.

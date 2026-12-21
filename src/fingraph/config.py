@@ -1,4 +1,7 @@
-"""configs/*.yaml 로더와 필수 환경변수 확인. 외부 입력이므로 경계에서 Pydantic으로 검증한다."""
+"""계약 파일 (Claude만 수정, 변경은 docs/contract_requests.md로 요청).
+
+configs/*.yaml 로더, 필수 환경변수 확인, DB 접속 인자. 외부 입력이므로 경계에서 Pydantic으로 검증한다.
+"""
 
 import os
 from pathlib import Path
@@ -105,3 +108,13 @@ def require_env(name: str) -> str:
     if not value:
         raise ConfigError(f"환경변수 {name} 없음 (.env 확인)")
     return value
+
+
+def db_params() -> dict[str, str]:
+    """psycopg.connect 인자. 비밀번호를 URL에 넣지 않는다(특수문자 이스케이프 문제 없음)."""
+    return {
+        "host": os.environ.get("POSTGRES_HOST", "localhost"),
+        "user": require_env("POSTGRES_USER"),
+        "password": require_env("POSTGRES_PASSWORD"),
+        "dbname": require_env("POSTGRES_DB"),
+    }

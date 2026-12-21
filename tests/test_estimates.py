@@ -167,6 +167,7 @@ def test_eval_always_disables_estimates(monkeypatch):
 
 def test_graph_flag_future_cutoff_no_prompt_change_and_no_retry(sample, actual, monkeypatch):
     raw = MockDraftService().list_drafts()[0].output.model_copy(update={"signal": "영업이익 83,334십억원."})
+    raw = raw.model_copy(update={"step": "추가 확인 필요."})
     llm = Mock()
     llm.generate.return_value = Mock(parsed_json=raw.model_dump(), model_id="mock")
     monkeypatch.setattr(nodes, "get_company", Mock(return_value=("00164779", "발행사")))

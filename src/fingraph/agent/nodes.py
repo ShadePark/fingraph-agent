@@ -18,9 +18,11 @@ from fingraph.agent.state import DraftState
 from fingraph.config import AnalystProfile
 from fingraph.db.repo import default_as_of, get_company, get_disclosures, get_quarterly, insert_draft
 from fingraph.estimates import comparison_for, estimates_enabled
+from fingraph.kg.step import STEP_TOPICS, render_step
 from fingraph.llm.llm_client import LLMClient, LLMError
 from fingraph.render.report import SourceDoc, quarter_label, render_report, render_table
 from fingraph.schemas import ChunkRetriever, DraftOutput, KGPath, KGRetriever, RetrievedChunk
+from fingraph.verify.kg_relations import check_kg_relations
 from fingraph.verify.rules import VerifyContext, build_report, verify
 
 log = logging.getLogger(__name__)
@@ -43,7 +45,7 @@ class Deps:
     analysts: dict[str, AnalystProfile]
     retrieve_chunks: ChunkRetriever
     retrieve_kg: KGRetriever
-    prompt_version: str = "draft_v1"
+    prompt_version: str = "draft_v2"
     estimates_enabled: bool = field(default_factory=estimates_enabled)
 
 
@@ -166,7 +168,8 @@ def _prompts(state: DraftState, deps: Deps) -> tuple[str, str]:
         retry = "\n[이전 시도 오류] 아래를 모두 고쳐서 다시 써라.\n" + "\n".join(
             f"- {e.rule} / {e.field} / {e.text or '(빈 값)'}: {e.detail}" for e in previous
         )
-    system = system_t.substitute(banned_terms=", ".join(profile.banned_terms), tone=profile.tone,
+    system = system_t.substitute(step_topics=", ".join(STEP_TOPICS),
+                                 banned_terms=", ".join(profile.banned_terms), tone=profile.tone,
                                  focus_kpis=", ".join(profile.focus_kpis))  # fmt: skip
     user = user_t.substitute(
         company_name=state["company_name"], stock_code=state["stock_code"],
@@ -204,7 +207,9 @@ def verify_node(state: DraftState, deps: Deps) -> DraftState:
         known_ids=_known_ids(state), banned_terms=state["profile"].banned_terms,
         comparison=state.get("comparison"),
     )  # fmt: skip
-    return {"attempt_errors": [*state["attempt_errors"], verify(state["output"], ctx)]}
+    errors = verify(state["output"], ctx)
+    errors.extend(check_kg_relations(state["output"].step, f"KR:{state['stock_code']}", state["kg_paths"]))
+    return {"attempt_errors": [*state["attempt_errors"], errors]}
 
 
 def after_verify(state: DraftState) -> str:
@@ -224,10 +229,13 @@ def render(state: DraftState, deps: Deps) -> DraftState:
     sources |= {
         c.doc_id: SourceDoc(c.doc_id, c.doc_name or c.doc_id, c.doc_date, c.is_synthetic) for c in state["chunks"]
     }
+    # 검증과 재시도는 모델 원문에 적용한다. 저장·표시할 Step은 마지막에 한 번만 조립한다.
+    step = render_step(state["output"].step, f"KR:{state['stock_code']}", state["kg_paths"])
+    output = state["output"].model_copy(update={"step": step})
     md = render_report(state["company_name"], state["stock_code"], state["rows"], state["fy"], state["q"],
-                       state["output"], state["profile"].disclaimer, sources, warning,
+                       output, state["profile"].disclaimer, sources, warning,
                        comparison=state.get("comparison"))  # fmt: skip
-    return {"report": report, "output_md": md}
+    return {"report": report, "output": output, "output_md": md}
 
 
 def _retrieval_record(state: DraftState) -> dict[str, Any]:
@@ -238,6 +246,7 @@ def _retrieval_record(state: DraftState) -> dict[str, Any]:
         "chunks": [c.model_dump(mode="json", exclude={"text"}) for c in state["chunks"]],
         "kg_paths": [[p.edges[0].source, p.edges[0].relation, p.edges[0].target,
                       p.edges[1].source, p.edges[1].relation, p.edges[1].target] for p in state["kg_paths"]],
+        "kg_evidence": [p.model_dump(mode="json") for p in state["kg_paths"]],
     }  # fmt: skip
 
 

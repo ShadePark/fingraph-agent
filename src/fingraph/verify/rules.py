@@ -41,14 +41,21 @@ def _rows(ctx: VerifyContext) -> tuple[QuarterRow | None, QuarterRow | None, Qua
     return by_q.get((ctx.fy - 1, ctx.q)), by_q.get(prev_key), by_q.get((ctx.fy, ctx.q))
 
 
-def allowed_values(ctx: VerifyContext) -> dict[Kind, list[Decimal]]:
-    """SQL 원천값(원) ∪ 파생 OPM·증감률(%)·OPM 변화(%p) ∪ 주입 청크 원문의 숫자."""
+Allowed = dict[Kind, list[tuple[Decimal, bool]]]  # (값, 부호까지 대조할지)
+
+
+def allowed_values(ctx: VerifyContext) -> Allowed:
+    """SQL 원천값(원) ∪ 파생 OPM·증감률(%)·OPM 변화(%p) ∪ 주입 청크 원문의 숫자.
+
+    SQL에서 계산한 비율·변화폭은 부호가 확실하므로 문장에 부호를 명시했으면 부호까지 맞춘다.
+    금액과 청크 숫자는 절댓값으로 대조한다("57.9% 감소"처럼 부호를 말로 쓰는 경우가 정상이다).
+    """
     yago, prev, cur = _rows(ctx)
     cols = [r for r in (yago, prev, cur) if r is not None]
-    allowed: dict[Kind, list[Decimal]] = {"money": [], "pct": [], "pp": []}
-    allowed["money"] += [Decimal(v) for r in cols for f in FIELDS if (v := getattr(r, f)) is not None]
+    allowed: Allowed = {"money": [], "pct": [], "pp": []}
+    allowed["money"] += [(Decimal(v), False) for r in cols for f in FIELDS if (v := getattr(r, f)) is not None]
     margins = {id(r): opm(r.op_income, r.revenue) for r in cols}
-    allowed["pct"] += [Decimal(str(m)) for m in margins.values() if m is not None]
+    allowed["pct"] += [(Decimal(str(m)), True) for m in margins.values() if m is not None]
     if cur is not None:
         for base in (prev, yago):
             if base is None:
@@ -56,13 +63,13 @@ def allowed_values(ctx: VerifyContext) -> dict[Kind, list[Decimal]]:
             for f in FIELDS:
                 change = compare(getattr(base, f), getattr(cur, f))
                 if change.kind is ChangeKind.PCT:
-                    allowed["pct"].append(Decimal(str(change.pct)))
+                    allowed["pct"].append((Decimal(str(change.pct)), True))
             pp = opm_change_pp(margins[id(base)], margins[id(cur)])
             if pp is not None:
-                allowed["pp"].append(Decimal(str(pp)))
+                allowed["pp"].append((Decimal(str(pp)), True))
     for chunk in ctx.chunk_texts:
         for n in extract_numbers(chunk):
-            allowed[n.kind].append(n.value)
+            allowed[n.kind].append((n.value, False))
     return allowed
 
 
@@ -79,8 +86,12 @@ def _non_pct_pairs(ctx: VerifyContext) -> list[tuple[str, str]]:
     return pairs
 
 
-def _matches(num: ExtractedNumber, allowed: dict[Kind, list[Decimal]]) -> bool:
-    return any(abs(abs(num.value) - abs(v)) <= num.tolerance for v in allowed[num.kind])
+def _matches(num: ExtractedNumber, allowed: Allowed) -> bool:
+    for v, sign_known in allowed[num.kind]:
+        diff = abs(num.value - v) if num.signed and sign_known else abs(abs(num.value) - abs(v))
+        if diff <= num.tolerance:
+            return True
+    return False
 
 
 def _check_numbers(output: DraftOutput, ctx: VerifyContext) -> list[VerifierError]:

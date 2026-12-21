@@ -156,3 +156,46 @@ def test_report_counts_all_attempts_and_corrections():
     assert fixed.model_dump() == {"detected": 2, "corrected": 2, "attempts": 2, "final_status": "pass", "errors": []}
     assert (stuck.detected, stuck.corrected, stuck.attempts, stuck.final_status) == (3, 0, 3, "warning")
     assert stuck.errors == [BAN]
+
+
+# --- silent-failure 리뷰(1d904e3) 반영: 추출 누락·부호
+@pytest.mark.parametrize(
+    ("text", "kind", "value"),
+    [
+        ("영업이익 8,300억 증가", "money", Decimal(830_000_000_000)),
+        ("영업이익 8,300억 원", "money", Decimal(830_000_000_000)),
+        ("매출 1.2천억원", "money", Decimal(120_000_000_000)),
+        ("영업이익률 79.7％", "pct", Decimal("79.7")),
+        ("영업이익률 12.3퍼센트", "pct", Decimal("12.3")),
+        ("OPM 5.2%포인트 상승", "pp", Decimal("5.2")),
+        ("OPM 120bp 상승", "pp", Decimal("1.2")),
+    ],
+)
+def test_extracts_units_written_in_other_common_forms(text, kind, value):
+    nums = extract_numbers(text)
+
+    assert [(n.kind, n.value) for n in nums] == [(kind, value)]
+
+
+def test_extracts_number_right_after_comma_and_both_range_ends():
+    assert [n.text for n in extract_numbers("12.3%,4.1%")] == ["12.3%", "4.1%"]
+    assert [(n.value, n.kind) for n in extract_numbers("50~83조원")] == [
+        (Decimal(50 * 10**12), "money"),
+        (Decimal(83 * 10**12), "money"),
+    ]
+
+
+@pytest.mark.parametrize(("text", "value"), [("△57.9%", Decimal("-57.9")), ("-57.9%", Decimal("-57.9"))])
+def test_explicit_negative_sign_is_kept(text, value):
+    (num,) = extract_numbers(text)
+
+    assert (num.value, num.signed) == (value, True)
+
+
+def test_explicit_sign_must_match_sql_change_but_unsigned_wording_passes(sk_ctx):
+    # 영업이익 QoQ +37.6%, 지배순이익 QoQ -57.9% (20261028800036 vs 20260814003509)
+    ok = draft(signal="영업이익 QoQ 37.6% 증가, 지배순이익 QoQ -57.9%, 지배순이익은 57.9% 감소.")
+    flipped = draft(signal="영업이익 QoQ -37.6%였다.")
+
+    assert verify(ok, sk_ctx) == []
+    assert [(e.rule, e.text) for e in verify(flipped, sk_ctx)] == [("number", "-37.6%")]

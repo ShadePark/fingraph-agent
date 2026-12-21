@@ -117,8 +117,10 @@ def _related_corp_codes(conn: psycopg.Connection, paths: list[KGPath]) -> list[s
 def retrieve_chunks(state: DraftState, deps: Deps) -> DraftState:
     profile, as_of, k = state["profile"], state["as_of"], state["profile"].retrieval.chunks_top_k
     corp_codes = list(dict.fromkeys([state["corp_code"], *_related_corp_codes(deps.conn, state["kg_paths"])]))
-    query = (f"{state['company_name']} {state['fy']}년 {state['q']}분기 실적 배경과 "
-             f"{', '.join(profile.focus_kpis)} 동인")  # fmt: skip
+    # Baseline과 같은 청크를 쓴다(SPEC 9.2). 키워드형 질의가 당기 잠정실적의 영업이익 행 청크까지 가져왔다
+    # (평가 스모크 Q20 실측: 문장형 "…실적 배경과 …동인"은 제목 청크만, 키워드형은 표 청크도 상위 6개에 듦).
+    label = f"{state['q']}Q{state['fy'] % 100:02d}"
+    query = f"{state['company_name']} {label} 실적 매출액 영업이익 순이익 영업이익률 {' '.join(profile.focus_kpis)}"
     chunks = deps.retrieve_chunks(query, corp_codes, as_of, k)
     late = [c.doc_id for c in chunks if c.doc_date > as_of]
     if late:  # 불변식 2

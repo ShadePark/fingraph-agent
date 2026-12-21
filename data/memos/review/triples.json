@@ -1,0 +1,80 @@
+[
+  {
+    "subject": "042700",
+    "subject_type": "Company",
+    "relation": "SUPPLIES_TO",
+    "object": "000660",
+    "object_type": "Company",
+    "review_id": "SYN_001-01",
+    "source_doc": "SYN_001.md",
+    "source_date": "2026-03-18",
+    "evidence": "042700은 000660에 HBM 적층용 본딩 장비를 공급한다.",
+    "is_synthetic": true,
+    "status": "pending"
+  },
+  {
+    "subject": "000660",
+    "subject_type": "Company",
+    "relation": "COMPETES_WITH",
+    "object": "005930",
+    "object_type": "Company",
+    "review_id": "SYN_001-02",
+    "source_doc": "SYN_001.md",
+    "source_date": "2026-03-18",
+    "evidence": "000660은 HBM 공급 계약을 두고 005930과 경쟁한다.",
+    "is_synthetic": true,
+    "status": "pending"
+  },
+  {
+    "subject": "240810",
+    "subject_type": "Company",
+    "relation": "SUPPLIES_TO",
+    "object": "005930",
+    "object_type": "Company",
+    "review_id": "SYN_002-01",
+    "source_doc": "SYN_002.md",
+    "source_date": "2026-06-17",
+    "evidence": "240810은 005930에 박막 증착 장비를 공급한다.",
+    "is_synthetic": true,
+    "status": "pending"
+  },
+  {
+    "subject": "박막 증착 장비의 반입 지연",
+    "subject_type": "Event",
+    "relation": "AFFECTS",
+    "object": "시험 가동 일정",
+    "object_type": "Event",
+    "review_id": "SYN_002-02",
+    "source_doc": "SYN_002.md",
+    "source_date": "2026-06-17",
+    "evidence": "박막 증착 장비의 반입 지연은 시험 가동 일정에 영향을 준다.",
+    "is_synthetic": true,
+    "status": "pending"
+  },
+  {
+    "subject": "005290",
+    "subject_type": "Company",
+    "relation": "SUPPLIES_TO",
+    "object": "005930",
+    "object_type": "Company",
+    "review_id": "SYN_003-01",
+    "source_doc": "SYN_003.md",
+    "source_date": "2026-09-16",
+    "evidence": "005290은 005930에 노광용 감광재를 공급한다.",
+    "is_synthetic": true,
+    "status": "pending"
+  },
+  {
+    "subject": "노광용 감광재의 조성 변경",
+    "subject_type": "Product",
+    "relation": "AFFECTS",
+    "object": "노광 공정",
+    "object_type": "Process",
+    "review_id": "SYN_003-02",
+    "source_doc": "SYN_003.md",
+    "source_date": "2026-09-16",
+    "evidence": "노광용 감광재의 조성 변경은 노광 공정에 영향을 준다.",
+    "is_synthetic": true,
+    "status": "pending"
+  }
+]

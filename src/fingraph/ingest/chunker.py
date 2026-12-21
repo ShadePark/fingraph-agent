@@ -6,16 +6,30 @@ from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
 from textwrap import wrap
+from typing import Literal
 
 import psycopg
+from pydantic import BaseModel, ConfigDict
 
 from fingraph.embed.ollama_embed import OllamaEmbedder
 from fingraph.ingest.dart_client import DartClient
 from fingraph.ingest.memos import Memo, load_memo
-from fingraph.schemas import RetrievedChunk
 
 # 표의 문맥(제목·단위·열 이름)을 별도로 덧붙일 수 있는 본문 목표 길이.
 TARGET_CHARS = 1200
+
+
+class NewChunk(BaseModel):
+    """DB가 chunk_id를 부여하기 전의 입력 행."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    doc_id: str
+    source_type: Literal["dart", "memo", "concall"]
+    doc_name: str
+    doc_date: date
+    corp_code: str | None
+    text: str
+    is_synthetic: bool
 
 
 class _Body(HTMLParser):
@@ -89,7 +103,7 @@ def _split(rows: list[tuple[str, str]]) -> list[str]:
     return result
 
 
-def dart_chunks(receipt: str, name: str, filed: date, corp_code: str, html: str) -> list[RetrievedChunk]:
+def dart_chunks(receipt: str, name: str, filed: date, corp_code: str, html: str) -> list[NewChunk]:
     parser = _Body()
     parser.feed(html)
     parser.close()
@@ -98,7 +112,7 @@ def dart_chunks(receipt: str, name: str, filed: date, corp_code: str, html: str)
     if not texts:
         raise ValueError(f"{receipt}: 공시 본문 없음")
     return [
-        RetrievedChunk(
+        NewChunk(
             doc_id=receipt,
             source_type="dart",
             doc_name=name,
@@ -111,10 +125,10 @@ def dart_chunks(receipt: str, name: str, filed: date, corp_code: str, html: str)
     ]
 
 
-def memo_chunks(memo: Memo, corp_code: str) -> list[RetrievedChunk]:
+def memo_chunks(memo: Memo, corp_code: str) -> list[NewChunk]:
     texts = _split([("p", line) for line in memo.text.splitlines()])
     return [
-        RetrievedChunk(
+        NewChunk(
             doc_id=memo.doc_id,
             source_type="memo",
             doc_name=memo.doc_name,
@@ -127,7 +141,7 @@ def memo_chunks(memo: Memo, corp_code: str) -> list[RetrievedChunk]:
     ]
 
 
-def replace_chunks(conn: psycopg.Connection, chunks: list[RetrievedChunk], embed: OllamaEmbedder) -> int:
+def replace_chunks(conn: psycopg.Connection, chunks: list[NewChunk], embed: OllamaEmbedder) -> int:
     if not chunks or any((c.doc_id, c.source_type) != (chunks[0].doc_id, chunks[0].source_type) for c in chunks):
         raise ValueError("교체할 문서 한 건이 필요합니다")
     vectors = embed([c.text for c in chunks])

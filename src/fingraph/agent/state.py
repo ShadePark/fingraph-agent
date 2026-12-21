@@ -14,19 +14,21 @@ class DraftState(TypedDict, total=False):
     fy: int
     q: int
     as_of: date | None  # None이면 SPEC 4.6 기본값
+    started: float  # time.perf_counter() 실행 시작 시각 (drafts.latency_ms)
     # load_profile
     profile: AnalystProfile
     corp_code: str
     company_name: str
     # fetch_financials / retrieve
     rows: list[QuarterRow]
+    filings: dict[str, tuple[str, date]]  # 실적표 출처 공시 rcept_no → (공시명, 접수일). 출처 ID로 인정
+    query: str
     kg_paths: list[KGPath]
     chunks: list[RetrievedChunk]
     # draft / verify (시도마다 하나씩 쌓인다)
     output: DraftOutput
     attempt_errors: list[list[VerifierError]]
     model_id: str
-    llm_ms: int
     # render / save
     report: VerifierReport
     output_md: str

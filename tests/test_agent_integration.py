@@ -17,14 +17,14 @@ from fingraph.db.repo import upsert_company, upsert_disclosure, upsert_financial
 from fingraph.ingest.financials import parse_report
 from fingraph.ingest.prelim_parser import parse_prelim
 from fingraph.llm.llm_client import LLMResult
-from fingraph.schemas import QuarterRow, RetrievedChunk
+from fingraph.schemas import KGEdge, KGPath, QuarterRow, RetrievedChunk
 
 pytestmark = pytest.mark.integration
 
 FIX = Path(__file__).parent / "fixtures"
 CORP, STOCK = "00164779", "000660"
 MEMO = RetrievedChunk(
-    doc_id="SYN_memo_test.md", source_type="memo", doc_name="테스트 메모", doc_date=date(2026, 10, 20),
+    chunk_id=1, doc_id="SYN_memo_test.md", source_type="memo", doc_name="테스트 메모", doc_date=date(2026, 10, 20),
     corp_code=CORP, text="HBM 수요가 실적을 이끌었다.", is_synthetic=True,
 )  # fmt: skip
 GOOD = {
@@ -83,11 +83,11 @@ def db(db_conn):
     return db_conn
 
 
-def deps(conn, llm, chunks=(MEMO,)) -> Deps:
+def deps(conn, llm, chunks=(MEMO,), paths=()) -> Deps:
     return Deps(
         conn=conn, llm=llm, analysts=load_analysts(),
         retrieve_chunks=lambda query, corp_codes, as_of, k: list(chunks),
-        retrieve_kg=lambda canonical_id, as_of, limit: [],
+        retrieve_kg=lambda canonical_id, as_of, limit: list(paths),
     )  # fmt: skip
 
 
@@ -125,7 +125,7 @@ def test_stops_after_two_regenerations_with_warning(db):
 
 
 def test_stops_when_retriever_returns_chunk_after_as_of(db):
-    late = MEMO.model_copy(update={"doc_id": "SYN_late.md", "doc_date": date(2026, 11, 20)})
+    late = MEMO.model_copy(update={"chunk_id": 2, "doc_id": "SYN_late.md", "doc_date": date(2026, 11, 20)})
 
     with pytest.raises(ValueError, match="이후 청크"):
         run_draft(deps(db, FakeLLM([GOOD]), chunks=(MEMO, late)), "memory", STOCK, 2026, 3)
@@ -134,3 +134,41 @@ def test_stops_when_retriever_returns_chunk_after_as_of(db):
 def test_stops_when_quarter_not_yet_published_at_as_of(db):
     with pytest.raises(ValueError, match="공개되지 않음"):
         run_draft(deps(db, FakeLLM([GOOD])), "memory", STOCK, 2026, 3, as_of=date(2026, 10, 27))
+
+
+def edge(source: str, target: str) -> KGEdge:
+    return KGEdge(source=source, relation="SUPPLIES_TO", target=target, source_doc="SYN_memo_test.md",
+                  source_date=date(2026, 10, 20), evidence="테스트 관계", is_synthetic=True)  # fmt: skip
+
+
+def test_key_may_cite_the_quarter_filing_and_retrieval_is_saved(db):
+    cites_filing = {**GOOD, "key_source_ids": ["20261028800036"]}  # 실적표 출처 공시(잠정)
+    long_memo = MEMO.model_copy(update={"text": "가" * 2000})
+    path = KGPath(edges=(edge("KR:000660", "EXT:CUSTOMER_A"), edge("EXT:CUSTOMER_A", "EXT:CUSTOMER_B")))
+
+    state = run_draft(deps(db, FakeLLM([cites_filing]), chunks=(long_memo,), paths=(path,)), "memory", STOCK, 2026, 3)
+
+    assert state["report"].final_status == "pass"
+    assert len(state["chunks"][0].text) == 600  # 프롬프트·Verifier가 같은 잘린 텍스트를 본다
+    saved = db.execute("SELECT retrieval FROM drafts WHERE draft_id = %s", (state["draft_id"],)).fetchone()[0]
+    assert saved["chunks"] == [{"chunk_id": 1, "doc_id": "SYN_memo_test.md", "source_type": "memo",
+                                "doc_name": "테스트 메모", "doc_date": "2026-10-20", "corp_code": CORP,
+                                "is_synthetic": True}]  # fmt: skip
+    assert saved["kg_paths"] == [["KR:000660", "SUPPLIES_TO", "EXT:CUSTOMER_A",
+                                  "EXT:CUSTOMER_A", "SUPPLIES_TO", "EXT:CUSTOMER_B"]]  # fmt: skip
+    assert "20261028800036" in saved["filings"]
+
+
+def test_stops_when_kg_path_does_not_start_at_company(db):
+    broken = KGPath(edges=(edge("EXT:CUSTOMER_A", "EXT:CUSTOMER_B"), edge("EXT:CUSTOMER_B", "EXT:CUSTOMER_C")))
+
+    with pytest.raises(ValueError, match="시작하지 않음"):
+        run_draft(deps(db, FakeLLM([GOOD]), paths=(broken,)), "memory", STOCK, 2026, 3)
+
+
+def test_schema_invalid_output_is_retried_once(db):
+    llm = FakeLLM([{"signal": "context 빠짐"}, GOOD])
+
+    state = run_draft(deps(db, llm), "memory", STOCK, 2026, 3)
+
+    assert len(llm.users) == 2 and state["report"].attempts == 1

@@ -4,6 +4,7 @@ SQL은 모두 파라미터 바인딩. 금액은 원 단위 정수 그대로 넣�
 """
 
 from datetime import date
+from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
@@ -102,17 +103,26 @@ def default_as_of(conn: psycopg.Connection, corp_code: str, fiscal_year: int, qu
     return row[0]
 
 
-def insert_draft(conn: psycopg.Connection, draft: dict) -> str:
-    """drafts 한 행. draft_id(UUID)는 DB가 만든다."""
-    row = conn.execute(
-        """
-        INSERT INTO drafts (analyst_id, corp_code, fiscal_year, quarter, pipeline, model_id, prompt_version, as_of,
-                            output_json, output_md, attempts, verifier_report, latency_ms)
-        VALUES (%(analyst_id)s, %(corp_code)s, %(fiscal_year)s, %(quarter)s, %(pipeline)s, %(model_id)s,
-                %(prompt_version)s, %(as_of)s, %(output_json)s, %(output_md)s, %(attempts)s, %(verifier_report)s,
-                %(latency_ms)s)
-        RETURNING draft_id
-        """,
-        draft,
-    ).fetchone()
+def get_disclosures(conn: psycopg.Connection, rcept_nos: list[str]) -> dict[str, tuple[str, date]]:
+    """rcept_no → (report_nm, rcept_dt). 출처 줄에 공시명과 접수일을 쓰기 위해 쓴다."""
+    rows = conn.execute(
+        "SELECT rcept_no, report_nm, rcept_dt FROM disclosures WHERE rcept_no = ANY(%s)", (rcept_nos,)
+    ).fetchall()
+    return {r[0]: (r[1], r[2]) for r in rows}
+
+
+def insert_draft(conn: psycopg.Connection, draft: dict[str, Any]) -> str:
+    """drafts 한 행. draft_id(UUID)는 DB가 만든다. 연결이 autocommit이 아니어도 저장되도록 트랜잭션으로 감싼다."""
+    with conn.transaction():
+        row = conn.execute(
+            """
+            INSERT INTO drafts (analyst_id, corp_code, fiscal_year, quarter, pipeline, model_id, prompt_version, as_of,
+                                output_json, output_md, attempts, verifier_report, retrieval, latency_ms)
+            VALUES (%(analyst_id)s, %(corp_code)s, %(fiscal_year)s, %(quarter)s, %(pipeline)s, %(model_id)s,
+                    %(prompt_version)s, %(as_of)s, %(output_json)s, %(output_md)s, %(attempts)s,
+                    %(verifier_report)s, %(retrieval)s, %(latency_ms)s)
+            RETURNING draft_id
+            """,
+            draft,
+        ).fetchone()
     return str(row[0])

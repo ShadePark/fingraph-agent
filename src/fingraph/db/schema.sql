@@ -61,6 +61,7 @@ CREATE TABLE drafts (
   output_md      TEXT,
   attempts       INT,
   verifier_report JSONB,
+  retrieval      JSONB,                -- 주입한 청크(chunk_id·doc_id·doc_date 등)·KG 경로·검색 질의. 평가(SPEC 9.3) 판정용
   latency_ms     INT,
   created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );

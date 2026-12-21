@@ -24,7 +24,7 @@ def _prev(fy: int, q: int) -> tuple[int, int]:
     return (fy - 1, 4) if q == 1 else (fy, q - 1)
 
 
-def _label(fy: int, q: int, row: QuarterRow | None) -> str:
+def quarter_label(fy: int, q: int, row: QuarterRow | None) -> str:
     return f"{q}Q{fy % 100:02d}" + ("P" if row is not None and row.status == "P" else "")
 
 
@@ -55,7 +55,7 @@ def render_table(rows: list[QuarterRow], fy: int, q: int) -> str:
     cols = [by_q.get(k) for k in keys]
 
     lines = [
-        "| 구분 | " + " | ".join(_label(*k, r) for k, r in zip(keys, cols, strict=True)) + " | QoQ | YoY |",
+        "| 구분 | " + " | ".join(quarter_label(*k, r) for k, r in zip(keys, cols, strict=True)) + " | QoQ | YoY |",
         "| :--- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for name, field in ITEMS[:2]:
@@ -71,7 +71,14 @@ def render_table(rows: list[QuarterRow], fy: int, q: int) -> str:
     return "\n".join(lines)
 
 
-def _item_line(name: str, field: str, cols, prev, yago, cur) -> str:
+def _item_line(
+    name: str,
+    field: str,
+    cols: list[QuarterRow | None],
+    prev: QuarterRow | None,
+    yago: QuarterRow | None,
+    cur: QuarterRow,
+) -> str:
     values = " | ".join(_bn(_get(r, field)) for r in cols)
     qoq = compare(_get(prev, field), _get(cur, field)).label()
     yoy = compare(_get(yago, field), _get(cur, field)).label()
@@ -104,7 +111,7 @@ def render_report(
 ) -> str:
     table = render_table(rows, fy, q)
     cur = next(r for r in rows if (r.fiscal_year, r.quarter) == (fy, q))
-    head = f"# {company_name} ({stock_code}) {_label(fy, q, cur)} 실적 코멘트 초안\n> {disclaimer}\n"
+    head = f"# {company_name} ({stock_code}) {quarter_label(fy, q, cur)} 실적 코멘트 초안\n> {disclaimer}\n"
     if warning:
         head += f"\n> Verifier 경고: {warning}\n"
     context = "\n".join(f"- {line.text}" for line in output.context)

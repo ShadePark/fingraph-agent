@@ -131,12 +131,25 @@ def retrieve_chunks(state: DraftState, deps: Deps) -> DraftState:
     return {"chunks": trimmed, "query": query}
 
 
-def _fmt_paths(paths: list[KGPath]) -> str:
+def _kg_names(conn: psycopg.Connection, paths: list[KGPath]) -> dict[str, str]:
+    """KR:종목코드 → 회사명(companies). 모델이 ID 대신 회사명으로 쓰도록 프롬프트에 함께 보여준다."""
+    codes = sorted({m[1] for p in paths for e in p.edges for cid in (e.source, e.target) if (m := _KR_ID.match(cid))})
+    if not codes:
+        return {}
+    rows = conn.execute("SELECT stock_code, name FROM companies WHERE stock_code = ANY(%s)", (codes,)).fetchall()
+    return {f"KR:{code}": name for code, name in rows}
+
+
+def _fmt_paths(paths: list[KGPath], names: dict[str, str]) -> str:
+    def label(cid: str) -> str:
+        return f"{names[cid]}({cid})" if cid in names else cid
+
     lines = []
     for p in paths:
         a, b = p.edges
         mark = " (가상)" if a.is_synthetic or b.is_synthetic else ""
-        lines.append(f"- {a.source} -{a.relation}-> {a.target} / {b.source} -{b.relation}-> {b.target}{mark}"
+        lines.append(f"- {label(a.source)} -{a.relation}-> {label(a.target)} / "
+                     f"{label(b.source)} -{b.relation}-> {label(b.target)}{mark}"
                      f" | 근거: {_one_line(a.evidence)} / {_one_line(b.evidence)}")  # fmt: skip
     return "\n".join(lines) or "(없음)"
 
@@ -166,7 +179,8 @@ def _prompts(state: DraftState, deps: Deps) -> tuple[str, str]:
         company_name=state["company_name"], stock_code=state["stock_code"],
         quarter_label=quarter_label(state["fy"], state["q"], _cur(state)), as_of=state["as_of"].isoformat(),
         table=render_table(state["rows"], state["fy"], state["q"]), filings=_fmt_filings(state["filings"]),
-        kg_paths=_fmt_paths(state["kg_paths"]), chunks=_fmt_chunks(state["chunks"]), retry_errors=retry,
+        kg_paths=_fmt_paths(state["kg_paths"], _kg_names(deps.conn, state["kg_paths"])),
+        chunks=_fmt_chunks(state["chunks"]), retry_errors=retry,
     )  # fmt: skip
     return system, user
 

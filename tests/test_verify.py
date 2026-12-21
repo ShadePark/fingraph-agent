@@ -199,3 +199,15 @@ def test_explicit_sign_must_match_sql_change_but_unsigned_wording_passes(sk_ctx)
 
     assert verify(ok, sk_ctx) == []
     assert [(e.rule, e.text) for e in verify(flipped, sk_ctx)] == [("number", "-37.6%")]
+
+
+# --- 평가 스모크(Q06, Bedrock)에서 나온 오탐: 흑전 지표와 같은 문장의 다른 지표 % 를 전환 오류로 잡음
+def test_percent_belongs_to_nearest_preceding_metric_not_to_turnaround_metric(turnaround_ctx):
+    # 매출 YoY +32.8% = (164,901백만원 − 124,198,201,773원) / 124,198,201,773원
+    # 영업이익은 흑전 (20250515001610 → 20260508900769)
+    out = draft(
+        signal="1Q26P 매출액 165십억원(YoY +32.8%), 영업이익 11십억원(YoY 흑자전환)을 기록했다.",
+        key="영업이익은 전년동기 대비 흑자전환했고 영업이익률은 6.5%였다.",
+    )
+
+    assert verify(out, turnaround_ctx) == []

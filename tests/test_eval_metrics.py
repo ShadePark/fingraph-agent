@@ -90,3 +90,9 @@ def test_report_table_counts_judged_tags_and_marks_the_rest_unmeasured(tmp_path)
     assert "| 조합 (N=2) |" in table
     assert "| FinGraph + Claude | 1/2 | 1/1 | 미측정 (판정 1/2) | 탐지 3 / 보정 1 |" in table
     assert "| Baseline + Claude | 미측정 | 미측정 | 미측정 | 해당 없음 |" in table
+
+
+def test_percent_sign_in_margin_value_cells_is_formatting_only():
+    md = MOCK_MD.replace("| 영업이익률 (%) | 46.6 | 76.3 | 79.7 |", "| 영업이익률 (%) | 46.6% | 76.3% | 79.7% |")
+
+    assert score_numbers(md, GOLD["Q20"]) == (True, [])

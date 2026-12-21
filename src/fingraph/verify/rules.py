@@ -6,14 +6,18 @@ from decimal import Decimal
 
 from fingraph.metrics import ChangeKind, compare, opm, opm_change_pp
 from fingraph.schemas import DraftOutput, QuarterRow, VerifierError, VerifierReport
-from fingraph.verify.numbers import ExtractedNumber, Kind, extract_numbers
+from fingraph.verify.numbers import ExtractedNumber, Kind, extract_numbers, normalize
 
 FIELDS = ("revenue", "op_income", "net_income_ctl")
 NON_PCT = (ChangeKind.TURN_PROFIT, ChangeKind.TURN_LOSS, ChangeKind.CONT_LOSS)
-METRIC_WORDS = {
-    "revenue": re.compile(r"매출"),
-    "op_income": re.compile(r"영업이익(?!률)"),
-    "net_income_ctl": re.compile(r"순이익"),
+# % 숫자는 문장에서 가장 가까운 앞쪽 지표명에 붙인다. 영업이익률·OPM은 영업이익과 다른 지표다.
+_METRIC = re.compile(r"영업이익률|OPM|영업이익|매출|순이익")
+_METRIC_FIELD = {
+    "매출": "revenue",
+    "영업이익": "op_income",
+    "순이익": "net_income_ctl",
+    "영업이익률": "opm",
+    "OPM": "opm",
 }
 DIRECTION_WORDS = {"qoq": re.compile(r"QoQ|전분기|직전\s*분기|전기\s*대비"), "yoy": re.compile(r"YoY|전년")}
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n")
@@ -100,11 +104,17 @@ def _check_numbers(output: DraftOutput, ctx: VerifyContext) -> list[VerifierErro
     errors: list[VerifierError] = []
     for field, text in _texts(output):
         for sentence in _SENTENCE_END.split(text):
-            hit = [(m, d) for m, d in pairs if METRIC_WORDS[m].search(sentence) and DIRECTION_WORDS[d].search(sentence)]
+            norm = normalize(sentence)
+            directions = {d for d, pattern in DIRECTION_WORDS.items() if pattern.search(norm)}
+            metrics = [(m.start(), _METRIC_FIELD[m.group(0)]) for m in _METRIC.finditer(norm)]
+            cursor = 0
             for num in extract_numbers(sentence):
+                pos = norm.find(num.text, cursor)
+                cursor = pos + len(num.text) if pos >= 0 else cursor
+                metric = next((f for start, f in reversed(metrics) if 0 <= start < pos), None)
+                hit = [d for d in directions if (metric, d) in pairs]
                 if hit and num.kind == "pct":
-                    metric, direction = hit[0]
-                    detail = f"흑전·적전·적지 지표({metric} {direction})에 % 증감률 사용"
+                    detail = f"흑전·적전·적지 지표({metric} {hit[0]})에 % 증감률 사용"
                     errors.append(VerifierError(rule="transition", field=field, text=num.text, detail=detail))
                 elif not _matches(num, allowed):
                     detail = "SQL 값·주입 청크 어디에도 없는 숫자"

@@ -20,3 +20,5 @@ Claude는 작업을 시작할 때마다 이 파일부터 읽고 `대기` 요청�
 | 2026-12-21 | Antigravity | .env.example, docker-compose.yml | `DEMO_ACCESS_CODE` 환경변수 키 추가 및 api 서비스 전달 | live 생성 인증(`X-Access-Code`) 설정 누락 방지 | 반영 (5dca92e, 값이 없으면 api 시작 시 경고) |
 | 2026-12-21 | Codex (knowledge) | pyproject.toml | dependencies에 공식 Python 드라이버 `neo4j` 추가 | SPEC §5의 Neo4j MERGE 적재·2-hop 조회·Heartbeat 실행에 필요 | 반영 (9d946b3, neo4j 6.4.1) |
 | 2026-12-21 | Antigravity | src/fingraph/schemas.py, src/fingraph/db/schema.sql | `DraftResponse`와 `drafts` 테이블에 근거(`chunks: list[RetrievedChunk]`, `kg_paths: list[KGPath]`) 확장 검토 | 서버 재시작 후에도 근거 패널이 청크·KG 경로를 일관되게 표시할 수 있도록 영속화 필요 (반영 전까지는 `GET /drafts/{id}/evidence`로 제공) | 대기 |
+| 2026-12-21 | Antigravity | Dockerfile | `COPY ui ./ui` 추가 | 운영 override(`deploy/docker-compose.prod.yml`)의 `ui` 컨테이너가 바인드 마운트 없이 독립 이미지로 실행되도록 하기 위함 | 대기 |
+| 2026-12-21 | Antigravity | .env.example | `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`, `S3_BACKUP_BUCKET` 키 이름 추가 및 EC2 IAM 역할 사용 안내 | Phase 7 운영 배포 시 Neo4j Aura·S3 백업 환경변수 일관성 확보 | 대기 |

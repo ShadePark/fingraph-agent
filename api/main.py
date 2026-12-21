@@ -4,6 +4,7 @@ USE_MOCK=true일 때만 MockDraftService를 쓰고, 기본값은 실제 LangGrap
 """
 
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -17,7 +18,7 @@ from api.mock_service import MockDraftService
 from api.pipeline_service import PipelineDraftService
 from api.router import router as drafts_router
 from api.service import is_use_mock
-from fingraph.config import db_params, load_analysts, load_app_config, require_env, warn_if_unset
+from fingraph.config import db_params, load_analysts, load_app_config, warn_if_unset
 
 log = logging.getLogger(__name__)
 
@@ -62,7 +63,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.config = load_app_config()
     app.state.analysts = load_analysts()
     app.state.db_params = db_params()
-    app.state.ollama_host = require_env("OLLAMA_HOST")
+    ollama_host = os.environ.get("OLLAMA_HOST", "").strip()
+    app.state.ollama_host = ollama_host or None
     warn_if_unset("DEMO_ACCESS_CODE", "live 생성 요청은 모두 거부됨")
     if is_use_mock():
         mock_svc = MockDraftService()
@@ -84,10 +86,13 @@ app.include_router(drafts_router)
 
 @app.get("/health")
 def health() -> JSONResponse:
+    ollama_status = (
+        check_ollama(app.state.ollama_host, app.state.config.embed.model) if app.state.ollama_host else NOT_CONFIGURED
+    )
     checks = {
         "db": check_db(app.state.db_params),
-        "ollama": check_ollama(app.state.ollama_host, app.state.config.embed.model),
+        "ollama": ollama_status,
         "neo4j": NOT_CONFIGURED,
     }
-    healthy = checks["db"] == OK and checks["ollama"] == OK
+    healthy = checks["db"] == OK and (app.state.ollama_host is None or checks["ollama"] == OK)
     return JSONResponse(status_code=200 if healthy else 503, content={"status": OK if healthy else ERROR, **checks})

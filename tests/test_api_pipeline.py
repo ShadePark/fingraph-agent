@@ -612,3 +612,141 @@ def test_pipeline_cached_and_feedback_work_with_as_of_and_audit_lookup(monkeypat
     assert fb.json()["model_id"] == "fake-llm"
     assert fb.json()["prompt_version"] == "draft_v1"
     assert ev_missing.status_code == 404
+
+
+class _BorrowedConn:
+    """세션 스코프 db_conn이 with 블록 종료 시 닫히지 않게 감싸는 테스트용 래퍼."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def __enter__(self) -> Any:
+        return self._conn
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        return None
+
+
+@pytest.mark.integration
+def test_integration_get_evidence_sql_matches_chunk_doc_id_and_filters_as_of(db_conn, caplog):
+    from psycopg.types.json import Jsonb
+
+    from fingraph.db.repo import insert_draft, upsert_company
+
+    db_conn.execute("TRUNCATE companies, disclosures, financials, chunks, drafts, feedback_logs, call_quota CASCADE")
+    corp_code = "00164779"
+    upsert_company(db_conn, corp_code, "000660", f"corp {corp_code}")
+
+    def insert_chunk(doc_id: str, doc_date: date, text: str) -> int:
+        row = db_conn.execute(
+            """
+            INSERT INTO chunks (doc_id, source_type, doc_name, doc_date, corp_code, text, is_synthetic)
+            VALUES (%s, 'memo', %s, %s, %s, %s, TRUE)
+            RETURNING chunk_id
+            """,
+            (doc_id, doc_id, doc_date, corp_code, text),
+        ).fetchone()
+        return int(row[0])
+
+    match_id = insert_chunk("SYN_match.md", date(2026, 10, 20), "정상 매칭 원문")
+    wrong_doc_chunk_id = insert_chunk("SYN_other.md", date(2026, 10, 20), "다른 문서의 원문")
+    late_chunk_id = insert_chunk("SYN_late.md", date(2026, 10, 29), "기준일 이후 미래 원문")
+    missing_chunk_id = late_chunk_id + 999
+
+    valid_path = SAMPLE_KG_PATH.model_dump(mode="json")
+    late_path = KGPath(
+        edges=(
+            SAMPLE_KG_PATH.edges[0],
+            SAMPLE_KG_PATH.edges[1].model_copy(update={"source_date": date(2026, 10, 29)}),
+        )
+    ).model_dump(mode="json")
+
+    retrieval = {
+        "query": "HBM 수요 동인",
+        "filings": [],
+        "chunks": [
+            {
+                "chunk_id": match_id,
+                "doc_id": "SYN_match.md",
+                "source_type": "memo",
+                "doc_name": "매칭 메모",
+                "doc_date": "2026-10-20",
+                "corp_code": corp_code,
+                "is_synthetic": True,
+            },
+            {
+                # chunk_id는 DB에 있지만 doc_id가 다르다 → 원문 오연결 금지, "원문 없음"
+                "chunk_id": wrong_doc_chunk_id,
+                "doc_id": "SYN_expected_other.md",
+                "source_type": "memo",
+                "doc_name": "doc_id 불일치 메모",
+                "doc_date": "2026-10-20",
+                "corp_code": corp_code,
+                "is_synthetic": True,
+            },
+            {
+                # DB에 존재하지 않는 chunk_id → "원문 없음"
+                "chunk_id": missing_chunk_id,
+                "doc_id": "SYN_deleted.md",
+                "source_type": "memo",
+                "doc_name": "삭제된 메모",
+                "doc_date": "2026-10-20",
+                "corp_code": corp_code,
+                "is_synthetic": True,
+            },
+            {
+                # doc_date > as_of → 기준일 이후 청크 제외
+                "chunk_id": late_chunk_id,
+                "doc_id": "SYN_late.md",
+                "source_type": "memo",
+                "doc_name": "미래 메모",
+                "doc_date": "2026-10-29",
+                "corp_code": corp_code,
+                "is_synthetic": True,
+            },
+        ],
+        "kg_evidence": [valid_path, late_path],
+    }
+
+    draft_id_str = insert_draft(
+        db_conn,
+        {
+            "analyst_id": "memory",
+            "corp_code": corp_code,
+            "fiscal_year": 2026,
+            "quarter": 3,
+            "pipeline": "fingraph",
+            "model_id": "fake-llm",
+            "prompt_version": "draft_v1",
+            "as_of": date(2026, 10, 28),
+            "output_json": Jsonb(SAMPLE_OUTPUT.model_dump()),
+            "output_md": SAMPLE_MD,
+            "attempts": 1,
+            "verifier_report": Jsonb(SAMPLE_REPORT.model_dump()),
+            "retrieval": Jsonb(retrieval),
+            "latency_ms": 10,
+        },
+    )
+
+    service = PipelineDraftService(
+        db_params={},
+        config=load_app_config(),
+        analysts=load_analysts(),
+        connect_fn=lambda: _BorrowedConn(db_conn),
+        llm_factory=lambda cfg: FakeLLM(),
+        embedder_factory=FakeEmbedder,
+        kg_driver_factory=FakeNeo4jDriver,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="api.pipeline_service"):
+        evidence = service.get_evidence(UUID(draft_id_str))
+
+    assert evidence is not None
+    assert [c.chunk_id for c in evidence.chunks] == [match_id, wrong_doc_chunk_id, missing_chunk_id]
+    assert [c.text for c in evidence.chunks] == ["정상 매칭 원문", MISSING_CHUNK_TEXT, MISSING_CHUNK_TEXT]
+    assert all("다른 문서의 원문" not in c.text for c in evidence.chunks)
+    assert all(c.doc_date <= date(2026, 10, 28) for c in evidence.chunks)
+    assert len(evidence.kg_paths) == 1
+    assert evidence.kg_paths[0].edges[0].source_date == date(2026, 10, 20)
+    assert evidence.kg_paths[0].edges[1].source_date == date(2026, 10, 21)
+    assert any("원문을 찾지 못함" in rec.message for rec in caplog.records)

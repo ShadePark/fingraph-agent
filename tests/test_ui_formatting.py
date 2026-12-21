@@ -2,6 +2,7 @@
 
 from dataclasses import fields
 from datetime import date
+from pathlib import Path
 from uuid import UUID
 
 import pytest
@@ -308,3 +309,77 @@ def test_api_client_get_evidence_parses_empty_and_populated_responses(monkeypatc
     assert len(evidence.chunks) == 1
     assert evidence.chunks[0].is_synthetic is True
     assert evidence.kg_paths == ()
+
+
+def test_resolve_active_live_draft_clears_when_switching_cached_scenario_in_same_quarter():
+    from ui import app as ui_app
+
+    drafts = MockDraftService().list_drafts()
+    preset_a, preset_b = drafts[0], drafts[1]
+    live_draft = preset_a.model_copy(update={"draft_id": UUID("99999999-9999-4999-8999-999999999999")})
+    key_a = (preset_a.analyst_id, preset_a.stock_code, preset_a.fy, preset_a.q, preset_a.draft_id)
+    key_b = (preset_b.analyst_id, preset_b.stock_code, preset_b.fy, preset_b.q, preset_b.draft_id)
+
+    state: dict = {ui_app._LIVE_RESULT_KEY: (key_a, live_draft)}
+
+    assert ui_app.resolve_active_live_draft(state, key_a) == live_draft
+    # 같은 분기에서 다른 시나리오(preset_b)로 바꾸면 실시간 결과 우선 상태가 해제된다
+    assert ui_app.resolve_active_live_draft(state, key_b) is None
+    assert ui_app._LIVE_RESULT_KEY not in state
+    # 다시 preset_a로 돌아와도 이미 해제되어 이전 캐시 시나리오가 보인다
+    assert ui_app.resolve_active_live_draft(state, key_a) is None
+
+
+def test_streamlit_switching_scenario_after_live_generation_shows_selected_cached_draft(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    drafts = MockDraftService().list_drafts()
+    pass_draft, warn_draft = drafts[0], drafts[1]
+    live_output = pass_draft.output.model_copy(update={"signal": "LIVE_SIGNAL_MARKER"})
+    live_draft = pass_draft.model_copy(
+        update={
+            "draft_id": UUID("99999999-9999-4999-8999-999999999999"),
+            "output": live_output,
+            "output_md": pass_draft.output_md.replace(pass_draft.output.signal, "LIVE_SIGNAL_MARKER"),
+        }
+    )
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def list_analysts(self):
+            return (
+                api_client.AnalystOption(
+                    analyst_id="memory",
+                    coverage=("000660",),
+                    focus_kpis=("HBM",),
+                    disclaimer="면책",
+                ),
+            )
+
+        def list_drafts(self):
+            return (pass_draft, warn_draft)
+
+        def get_draft(self, draft_id: UUID):
+            return pass_draft if draft_id == pass_draft.draft_id else warn_draft
+
+        def request_draft(self, req: DraftRequest, access_code: str | None = None):
+            assert req.mode == "live" and access_code == "pass-code"
+            return live_draft
+
+        def get_evidence(self, draft_id: UUID):
+            return api_client.DraftEvidence()
+
+    monkeypatch.setattr(api_client, "FinGraphApiClient", FakeClient)
+
+    app_path = Path(__file__).resolve().parent.parent / "ui" / "app.py"
+    at = AppTest.from_file(app_path, default_timeout=10).run()
+    at.text_input[0].input("pass-code").run()
+    at.button[0].click().run()
+    assert any("LIVE_SIGNAL_MARKER" in m.value for m in at.markdown)
+
+    # 같은 분기에서 #2 경고 시나리오로 변경하면 실시간 결과가 해제되고 #2 경고가 표시된다
+    at.radio[0].set_value(1).run()
+    assert not any("LIVE_SIGNAL_MARKER" in m.value for m in at.markdown)
+    assert any("목표주가" in w.value for w in at.warning)

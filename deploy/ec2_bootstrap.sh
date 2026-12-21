@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Ubuntu 24.04 LTS EC2(t3.small 기준) 초기 설치 스크립트
-# - Docker Engine + Docker Compose 플러그인, AWS CLI v2, 2GB 스왑파일을 설치한다.
+# Ubuntu 24.04 LTS EC2(t3.medium 기준, SPEC 12) 초기 설치 스크립트
+# - Docker Engine + Docker Compose 플러그인, AWS CLI v2(공식 PGP 서명 검증), 4GB 스왑파일을 설치한다.
 # - AWS 자격증명은 .env에 넣지 않고 EC2 IAM 역할(IMDSv2, hop limit=2)을 사용한다.
 
 set -euo pipefail
 
-SWAP_SIZE_GB="${SWAP_SIZE_GB:-2}"
+SWAP_SIZE_GB="${SWAP_SIZE_GB:-4}"
 SWAP_FILE="/swapfile"
 APP_DIR="/opt/fingraph-agent"
+AWS_CLI_PGP_FPR="FB5DB77FD5C118B80511ADA8A6310ACC4672475C"
 
 echo "[1/5] 기본 패키지 업데이트 및 필수 도구 설치"
 sudo apt-get update -y
@@ -41,17 +42,30 @@ fi
 sudo systemctl enable --now docker
 sudo usermod -aG docker "${USER}"
 
-echo "[4/5] AWS CLI v2 설치 (S3 초안 백업용, 자격증명은 EC2 IAM 역할 사용)"
+echo "[4/5] AWS CLI v2 설치 (공식 PGP 서명 검증 후 설치, 자격증명은 EC2 IAM 역할 사용)"
 if ! command -v aws >/dev/null 2>&1; then
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "${TMP_DIR}"' EXIT
+  GNUPGHOME="${TMP_DIR}/gnupg"
+  mkdir -p "${GNUPGHOME}"
+  chmod 700 "${GNUPGHOME}"
+  export GNUPGHOME
+
   ARCH="$(uname -m)"
   if [ "${ARCH}" = "aarch64" ]; then
-    AWS_ZIP_URL="https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip"
+    AWS_BASE_URL="https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip"
   else
-    AWS_ZIP_URL="https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
+    AWS_BASE_URL="https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
   fi
-  curl -fsSL "${AWS_ZIP_URL}" -o "${TMP_DIR}/awscliv2.zip"
+  curl -fsSL "${AWS_BASE_URL}" -o "${TMP_DIR}/awscliv2.zip"
+  curl -fsSL "${AWS_BASE_URL}.sig" -o "${TMP_DIR}/awscliv2.zip.sig"
+
+  # 공식 AWS CLI Team PGP 공개키 수신 및 지문 확인 후 패키지 서명 검증
+  gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys "${AWS_CLI_PGP_FPR}" \
+    || gpg --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys "${AWS_CLI_PGP_FPR}"
+  gpg --batch --with-colons --fingerprint "${AWS_CLI_PGP_FPR}" | grep -q "^fpr:::::::::${AWS_CLI_PGP_FPR}:$"
+  gpg --batch --verify "${TMP_DIR}/awscliv2.zip.sig" "${TMP_DIR}/awscliv2.zip"
+
   unzip -q "${TMP_DIR}/awscliv2.zip" -d "${TMP_DIR}"
   sudo "${TMP_DIR}/aws/install"
 fi

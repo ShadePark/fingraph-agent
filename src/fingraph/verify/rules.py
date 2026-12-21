@@ -1,0 +1,146 @@
+"""Verifier 규칙 1~4와 리포트 (SPEC 7장). LLM이 쓴 문장만 검사한다(실적표는 코드가 그린다)."""
+
+import re
+from dataclasses import dataclass
+from decimal import Decimal
+
+from fingraph.metrics import ChangeKind, compare, opm, opm_change_pp
+from fingraph.schemas import DraftOutput, QuarterRow, VerifierError, VerifierReport
+from fingraph.verify.numbers import ExtractedNumber, Kind, extract_numbers
+
+FIELDS = ("revenue", "op_income", "net_income_ctl")
+NON_PCT = (ChangeKind.TURN_PROFIT, ChangeKind.TURN_LOSS, ChangeKind.CONT_LOSS)
+METRIC_WORDS = {
+    "revenue": re.compile(r"매출"),
+    "op_income": re.compile(r"영업이익(?!률)"),
+    "net_income_ctl": re.compile(r"순이익"),
+}
+DIRECTION_WORDS = {"qoq": re.compile(r"QoQ|전분기|직전\s*분기|전기\s*대비"), "yoy": re.compile(r"YoY|전년")}
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n")
+
+
+@dataclass(frozen=True)
+class VerifyContext:
+    rows: list[QuarterRow]  # get_quarterly 결과 (as_of 필터 적용 후)
+    fy: int
+    q: int
+    chunk_texts: tuple[str, ...]  # 이번 실행에서 주입된 청크 원문
+    known_ids: frozenset[str]  # 이번 실행에서 주입된 청크·공시의 doc_id (DB에 있는 것만)
+    banned_terms: tuple[str, ...]  # analysts/*.yaml banned_terms
+
+
+def _texts(output: DraftOutput) -> list[tuple[str, str]]:
+    return [("signal", output.signal), ("key", output.key), ("step", output.step)] + [
+        ("context", line.text) for line in output.context
+    ]
+
+
+def _rows(ctx: VerifyContext) -> tuple[QuarterRow | None, QuarterRow | None, QuarterRow | None]:
+    by_q = {(r.fiscal_year, r.quarter): r for r in ctx.rows}
+    prev_key = (ctx.fy - 1, 4) if ctx.q == 1 else (ctx.fy, ctx.q - 1)
+    return by_q.get((ctx.fy - 1, ctx.q)), by_q.get(prev_key), by_q.get((ctx.fy, ctx.q))
+
+
+def allowed_values(ctx: VerifyContext) -> dict[Kind, list[Decimal]]:
+    """SQL 원천값(원) ∪ 파생 OPM·증감률(%)·OPM 변화(%p) ∪ 주입 청크 원문의 숫자."""
+    yago, prev, cur = _rows(ctx)
+    cols = [r for r in (yago, prev, cur) if r is not None]
+    allowed: dict[Kind, list[Decimal]] = {"money": [], "pct": [], "pp": []}
+    allowed["money"] += [Decimal(v) for r in cols for f in FIELDS if (v := getattr(r, f)) is not None]
+    margins = {id(r): opm(r.op_income, r.revenue) for r in cols}
+    allowed["pct"] += [Decimal(str(m)) for m in margins.values() if m is not None]
+    if cur is not None:
+        for base in (prev, yago):
+            if base is None:
+                continue
+            for f in FIELDS:
+                change = compare(getattr(base, f), getattr(cur, f))
+                if change.kind is ChangeKind.PCT:
+                    allowed["pct"].append(Decimal(str(change.pct)))
+            pp = opm_change_pp(margins[id(base)], margins[id(cur)])
+            if pp is not None:
+                allowed["pp"].append(Decimal(str(pp)))
+    for chunk in ctx.chunk_texts:
+        for n in extract_numbers(chunk):
+            allowed[n.kind].append(n.value)
+    return allowed
+
+
+def _non_pct_pairs(ctx: VerifyContext) -> list[tuple[str, str]]:
+    """흑전·적전·적지인 (지표, 방향). 이 조합에 % 증감률을 쓰면 규칙 2 오류."""
+    yago, prev, cur = _rows(ctx)
+    if cur is None:
+        return []
+    pairs = []
+    for direction, base in (("qoq", prev), ("yoy", yago)):
+        for f in FIELDS:
+            if base is not None and compare(getattr(base, f), getattr(cur, f)).kind in NON_PCT:
+                pairs.append((f, direction))
+    return pairs
+
+
+def _matches(num: ExtractedNumber, allowed: dict[Kind, list[Decimal]]) -> bool:
+    return any(abs(abs(num.value) - abs(v)) <= num.tolerance for v in allowed[num.kind])
+
+
+def _check_numbers(output: DraftOutput, ctx: VerifyContext) -> list[VerifierError]:
+    allowed = allowed_values(ctx)
+    pairs = _non_pct_pairs(ctx)
+    errors: list[VerifierError] = []
+    for field, text in _texts(output):
+        for sentence in _SENTENCE_END.split(text):
+            hit = [(m, d) for m, d in pairs if METRIC_WORDS[m].search(sentence) and DIRECTION_WORDS[d].search(sentence)]
+            for num in extract_numbers(sentence):
+                if hit and num.kind == "pct":
+                    metric, direction = hit[0]
+                    detail = f"흑전·적전·적지 지표({metric} {direction})에 % 증감률 사용"
+                    errors.append(VerifierError(rule="transition", field=field, text=num.text, detail=detail))
+                elif not _matches(num, allowed):
+                    detail = "SQL 값·주입 청크 어디에도 없는 숫자"
+                    errors.append(VerifierError(rule="number", field=field, text=num.text, detail=detail))
+    return errors
+
+
+def _check_banned(output: DraftOutput, ctx: VerifyContext) -> list[VerifierError]:
+    return [
+        VerifierError(rule="banned_term", field="step", text=term, detail="Step 금지어(투자 판단)")
+        for term in ctx.banned_terms
+        if term in output.step
+    ]
+
+
+def _check_sources(output: DraftOutput, ctx: VerifyContext) -> list[VerifierError]:
+    errors: list[VerifierError] = []
+    groups = [("key", output.key_source_ids)] + [("context", line.source_ids) for line in output.context]
+    for field, ids in groups:
+        if not ids:
+            errors.append(VerifierError(rule="source", field=field, text="", detail="출처 ID 없음"))
+        errors += [
+            VerifierError(rule="source", field=field, text=sid, detail="이번 실행에서 주입되지 않은 출처 ID")
+            for sid in ids
+            if sid not in ctx.known_ids
+        ]
+    return errors
+
+
+def verify(output: DraftOutput, ctx: VerifyContext) -> list[VerifierError]:
+    return _check_numbers(output, ctx) + _check_banned(output, ctx) + _check_sources(output, ctx)
+
+
+def build_report(attempt_errors: list[list[VerifierError]]) -> VerifierReport:
+    """detected=모든 시도의 오류 수 합, corrected=앞선 시도에 있었고 마지막 시도에 없는 오류 수."""
+    if not attempt_errors:
+        raise ValueError("시도가 하나도 없음")
+    final = attempt_errors[-1]
+
+    def key(e: VerifierError) -> tuple[str, str, str]:
+        return (e.rule, e.field, e.text)
+
+    earlier = {key(e) for errors in attempt_errors[:-1] for e in errors}
+    return VerifierReport(
+        detected=sum(len(errors) for errors in attempt_errors),
+        corrected=len(earlier - {key(e) for e in final}),
+        attempts=len(attempt_errors),
+        final_status="warning" if final else "pass",
+        errors=final,
+    )

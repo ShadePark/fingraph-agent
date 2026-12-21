@@ -1,0 +1,158 @@
+"""Verifier (SPEC 7장, 14장 오탐 방지). 허용 값은 실제 공시에서 만든 행이다.
+
+- corp 00164779 3Q26P: 3Q25 F 20251114001805, 2Q26 F 20260814003509, 3Q26P 20261028800036
+  영업이익 83,333,818백만원, 영업이익률 79.7%, 영업이익 QoQ 37.6%, OPM QoQ 3.3%p, 지배순이익 QoQ -57.9%
+- corp 01135941 1Q26P: 1Q25 F 20250515001610 영업이익 -7,381,274,200원 → 1Q26P 20260508900769 10,734백만원 (YoY 흑전)
+"""
+
+import json
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from fingraph.ingest.financials import parse_report
+from fingraph.ingest.prelim_parser import parse_prelim
+from fingraph.schemas import DraftOutput, QuarterRow, SourcedLine, VerifierError
+from fingraph.verify.numbers import extract_numbers
+from fingraph.verify.rules import VerifyContext, build_report, verify
+
+pytestmark = pytest.mark.unit
+
+FIX = Path(__file__).parent / "fixtures"
+BANNED = ("매수", "매도", "목표주가", "저평가", "고평가", "상향 여지", "투자의견")
+
+
+def f_row(name: str, quarter: int, filed: date) -> QuarterRow:
+    rep = parse_report(json.loads((FIX / "fnltt" / f"{name}.json").read_text(encoding="utf-8")), "CFS")
+    m = rep.three_month
+    return QuarterRow(fiscal_year=rep.fiscal_year, quarter=quarter, status="F", basis="CFS", available_at=filed,
+                      revenue=m.revenue, op_income=m.op_income, net_income_ctl=m.net_income_ctl,
+                      rcept_no=rep.rcept_no)  # fmt: skip
+
+
+def p_row(rcept_no: str, filed: date) -> QuarterRow:
+    p = parse_prelim((FIX / "prelim" / f"{rcept_no}.html").read_text(encoding="utf-8"))
+    return QuarterRow(fiscal_year=p.fiscal_year, quarter=p.quarter, status="P", basis="CFS", available_at=filed,
+                      revenue=p.revenue, op_income=p.op_income, net_income_ctl=p.net_income_ctl,
+                      rcept_no=rcept_no)  # fmt: skip
+
+
+@pytest.fixture
+def sk_ctx() -> VerifyContext:
+    rows = [
+        f_row("00164779_2025_11014_CFS", 3, date(2025, 11, 14)),
+        f_row("00164779_2026_11012_CFS", 2, date(2026, 8, 14)),
+        p_row("20261028800036", date(2026, 10, 28)),
+    ]
+    return VerifyContext(rows=rows, fy=2026, q=3, chunk_texts=("HBM 매출 비중은 40%를 넘었다.",),
+                         known_ids=frozenset({"20261028800036", "SYN_memo_01.md"}), banned_terms=BANNED)  # fmt: skip
+
+
+def draft(signal: str = "", key: str = "", step: str = "", key_ids=("20261028800036",), ctx_ids=("SYN_memo_01.md",)):
+    return DraftOutput(signal=signal, key=key, key_source_ids=list(key_ids), step=step,
+                       context=[SourcedLine(text="맥락", source_ids=list(ctx_ids))])  # fmt: skip
+
+
+# --- 추출·오탐 방지 (SPEC 14)
+def test_product_period_and_ordinal_expressions_are_not_extracted():
+    text = (
+        "HBM4 12단 적층과 HBM3E, 1c 공정, 321단 NAND, DDR5 수요로 3Q26 실적이 2026년 3분기에 개선됐다."
+        " 3줄 요약, 2회 재생성."
+    )
+
+    assert extract_numbers(text) == []
+
+
+def test_extracts_money_and_ratio_with_precision_tolerance():
+    nums = extract_numbers("영업이익 83.3조원, 매출 104,615십억원, 영업이익률 79.7%, OPM 3.3%p 상승")
+
+    assert [(n.text, n.kind) for n in nums] == [("83.3조원", "money"), ("104,615십억원", "money"),
+                                                ("79.7%", "pct"), ("3.3%p", "pp")]  # fmt: skip
+    assert nums[0].value == Decimal("83.3") * 10**12 and nums[0].tolerance == Decimal("0.05") * 10**12
+    assert nums[1].tolerance == Decimal("0.5") * 10**9
+
+
+def test_compound_trillion_and_hundred_million_is_one_value():
+    nums = extract_numbers("영업이익 1조 2,000억원")
+
+    assert [(n.text, n.value) for n in nums] == [("1조 2,000억원", Decimal(1_200_000_000_000))]
+
+
+# --- 규칙 1: 수치 대조
+@pytest.mark.parametrize("text", ["83조원", "83,334십억원", "83.3조원", "83,333,818백만원"])
+def test_same_operating_income_in_any_unit_and_precision_passes(sk_ctx, text):
+    assert verify(draft(signal=f"3Q26P 영업이익은 {text}이다."), sk_ctx) == []
+
+
+@pytest.mark.parametrize("text", ["83.5조원", "84조원", "83,400십억원"])
+def test_operating_income_outside_written_precision_fails(sk_ctx, text):
+    errors = verify(draft(signal=f"3Q26P 영업이익은 {text}이다."), sk_ctx)
+
+    assert [(e.rule, e.field, e.text) for e in errors] == [("number", "signal", text)]
+
+
+def test_ratios_from_sql_pass_and_unknown_ratio_fails(sk_ctx):
+    ok = draft(signal="영업이익률 79.7%, 영업이익 QoQ 37.6%, OPM 3.3%p 상승, 지배순이익은 57.9% 감소.")
+    bad = draft(signal="영업이익률 79.8%다.")
+
+    assert verify(ok, sk_ctx) == []
+    assert [e.text for e in verify(bad, sk_ctx)] == ["79.8%"]
+
+
+def test_numbers_in_injected_chunks_are_allowed(sk_ctx):
+    no_chunk = VerifyContext(**{**sk_ctx.__dict__, "chunk_texts": ()})
+    out = draft(key="컨콜에서 HBM 매출 비중이 40%라고 밝혔다.")
+
+    assert verify(out, sk_ctx) == []
+    assert [e.text for e in verify(out, no_chunk)] == ["40%"]
+
+
+# --- 규칙 2: 흑전·적전·적지에 % 금지
+@pytest.fixture
+def turnaround_ctx() -> VerifyContext:
+    rows = [f_row("01135941_2025_11013_CFS", 1, date(2025, 5, 15)), p_row("20260508900769", date(2026, 5, 8))]
+    return VerifyContext(rows=rows, fy=2026, q=1, chunk_texts=(), known_ids=frozenset({"20261028800036",
+                         "SYN_memo_01.md"}), banned_terms=BANNED)  # fmt: skip
+
+
+def test_percent_change_on_turnaround_metric_is_transition_error(turnaround_ctx):
+    errors = verify(draft(signal="1Q26P 영업이익은 YoY 245.4% 증가했다."), turnaround_ctx)
+
+    assert [(e.rule, e.text) for e in errors] == [("transition", "245.4%")]
+
+
+def test_turnaround_wording_without_percent_passes(turnaround_ctx):
+    assert verify(draft(signal="1Q26P 영업이익은 전년동기 대비 흑자전환했다."), turnaround_ctx) == []
+
+
+# --- 규칙 3: Step 금지어
+def test_banned_terms_in_step_are_errors(sk_ctx):
+    errors = verify(draft(step="목표주가 상향 여지가 있다."), sk_ctx)
+
+    assert sorted((e.rule, e.text) for e in errors) == [("banned_term", "목표주가"), ("banned_term", "상향 여지")]
+
+
+# --- 규칙 4: 출처 존재
+def test_missing_or_unknown_sources_are_errors(sk_ctx):
+    errors = verify(draft(key_ids=(), ctx_ids=("20990101000000",)), sk_ctx)
+
+    assert sorted((e.rule, e.field, e.text) for e in errors) == [
+        ("source", "context", "20990101000000"),
+        ("source", "key", ""),
+    ]
+
+
+# --- 리포트 (SPEC 7.5)
+NUM = VerifierError(rule="number", field="signal", text="83.5조원", detail="x")
+BAN = VerifierError(rule="banned_term", field="step", text="목표주가", detail="x")
+
+
+def test_report_counts_all_attempts_and_corrections():
+    fixed = build_report([[NUM, BAN], []])
+    stuck = build_report([[BAN], [BAN], [BAN]])
+
+    assert fixed.model_dump() == {"detected": 2, "corrected": 2, "attempts": 2, "final_status": "pass", "errors": []}
+    assert (stuck.detected, stuck.corrected, stuck.attempts, stuck.final_status) == (3, 0, 3, "warning")
+    assert stuck.errors == [BAN]

@@ -211,3 +211,24 @@ def test_percent_belongs_to_nearest_preceding_metric_not_to_turnaround_metric(tu
     )
 
     assert verify(out, turnaround_ctx) == []
+
+
+# --- 평가 스모크(Q20, Bedrock): 공시 표 숫자는 단위 없이 쓰이고 단위는 표 머리에만 있어 허용 값에서 빠짐
+SK_TABLE_CHUNK = (  # chunk 254 원문 일부 (20261028800036, 단위 : 백만원)
+    "1. 연결실적내용 | 단위 : 백만원, %\n"
+    "영업이익 | 당해실적 | 83,333,818 | 60,542,608 | 37.6 | - | 11,383,390 | 632.1 | -\n"
+    "누계실적 | 181,486,709 | - | - | - | 28,036,745 | 547.3 | -"
+)
+
+
+def test_unitless_table_numbers_count_in_the_unit_declared_by_the_chunk(sk_ctx):
+    ctx = VerifyContext(**{**sk_ctx.__dict__, "chunk_texts": (SK_TABLE_CHUNK,)})
+
+    assert verify(draft(key="잠정 공시 기준 누계 영업이익은 181,487십억원이다."), ctx) == []
+
+
+def test_table_numbers_without_unit_declaration_are_not_allowed(sk_ctx):
+    no_unit = SK_TABLE_CHUNK.replace("단위 : 백만원, %", "")
+    ctx = VerifyContext(**{**sk_ctx.__dict__, "chunk_texts": (no_unit,)})
+
+    assert [e.text for e in verify(draft(key="누계 영업이익은 181,487십억원이다."), ctx)] == ["181,487십억원"]

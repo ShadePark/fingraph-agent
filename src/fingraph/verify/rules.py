@@ -7,6 +7,7 @@ from decimal import Decimal
 from fingraph.metrics import ChangeKind, compare, opm, opm_change_pp
 from fingraph.schemas import DraftOutput, QuarterRow, VerifierError, VerifierReport
 from fingraph.verify.numbers import ExtractedNumber, Kind, extract_numbers, normalize
+from fingraph.verify.whitelist import mask
 
 FIELDS = ("revenue", "op_income", "net_income_ctl")
 NON_PCT = (ChangeKind.TURN_PROFIT, ChangeKind.TURN_LOSS, ChangeKind.CONT_LOSS)
@@ -21,6 +22,10 @@ _METRIC_FIELD = {
 }
 DIRECTION_WORDS = {"qoq": re.compile(r"QoQ|전분기|직전\s*분기|전기\s*대비"), "yoy": re.compile(r"YoY|전년")}
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n")
+# 공시 표는 숫자에 단위를 붙이지 않고 표 머리에 "단위 : 백만원"으로 한 번만 쓴다. 그 단위로 표의 숫자를 환산한다.
+_UNIT_DECL = re.compile(r"단위\s*[:：]\s*(조원|억원|백만원|천원|원)")
+_TABLE_NUM = re.compile(r"(?<![\d.,])-?\d{1,3}(?:,\d{3})+(?![\d,])")  # 천 단위 쉼표가 있는 숫자만(전화번호·연도 제외)
+TABLE_UNITS = {"조원": 10**12, "억원": 10**8, "백만원": 10**6, "천원": 10**3, "원": 1}
 
 
 @dataclass(frozen=True)
@@ -74,6 +79,9 @@ def allowed_values(ctx: VerifyContext) -> Allowed:
     for chunk in ctx.chunk_texts:
         for n in extract_numbers(chunk):
             allowed[n.kind].append((n.value, False))
+        if unit := _UNIT_DECL.search(chunk):
+            scale = TABLE_UNITS[unit.group(1)]
+            allowed["money"] += [(Decimal(x.replace(",", "")) * scale, False) for x in _TABLE_NUM.findall(mask(chunk))]
     return allowed
 
 

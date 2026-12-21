@@ -17,6 +17,7 @@ dependencies = [
     "boto3",
     "streamlit",
     "langgraph",
+    "neo4j",
 ]
 
 [project.optional-dependencies]

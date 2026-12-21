@@ -12,15 +12,18 @@ from uuid import UUID
 import requests
 from pydantic import TypeAdapter
 
-from fingraph.schemas import DraftRequest, DraftResponse, FeedbackRequest
+from fingraph.schemas import DraftRequest, DraftResponse, FeedbackRequest, KGPath, RetrievedChunk
 
 log = logging.getLogger(__name__)
 
 DEFAULT_API_BASE_URL = "http://localhost:8000"
 API_BASE_URL_ENV = "API_BASE_URL"
 DEFAULT_TIMEOUT_S = 5.0
+LIVE_TIMEOUT_S = 300.0  # 로컬 Qwen(7B) + 재생성 최대 2회 소요 시간을 고려한 넉넉한 타임아웃
 
 _DRAFT_LIST_ADAPTER = TypeAdapter(list[DraftResponse])
+_CHUNK_LIST_ADAPTER = TypeAdapter(list[RetrievedChunk])
+_KG_PATH_LIST_ADAPTER = TypeAdapter(list[KGPath])
 
 
 class ApiConnectionError(RuntimeError):
@@ -44,6 +47,12 @@ class AnalystOption:
     disclaimer: str
 
 
+@dataclass(frozen=True)
+class DraftEvidence:
+    chunks: tuple[RetrievedChunk, ...] = ()
+    kg_paths: tuple[KGPath, ...] = ()
+
+
 def resolve_api_base_url() -> str:
     raw = os.environ.get(API_BASE_URL_ENV, DEFAULT_API_BASE_URL).strip()
     return (raw or DEFAULT_API_BASE_URL).rstrip("/")
@@ -62,14 +71,38 @@ def _extract_error_detail(resp: requests.Response) -> str:
 class FinGraphApiClient:
     """FastAPI 엔드포인트를 호출하는 얇은 HTTP 클라이언트."""
 
-    def __init__(self, base_url: str | None = None, timeout_s: float = DEFAULT_TIMEOUT_S) -> None:
+    def __init__(
+        self,
+        base_url: str | None = None,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        live_timeout_s: float = LIVE_TIMEOUT_S,
+    ) -> None:
         self.base_url = (base_url or resolve_api_base_url()).rstrip("/")
         self.timeout_s = timeout_s
+        self.live_timeout_s = live_timeout_s
 
-    def _request(self, method: str, path: str, json_body: dict[str, Any] | None = None) -> Any:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout_s: float | None = None,
+    ) -> Any:
         url = f"{self.base_url}{path}"
+        effective_timeout = self.timeout_s if timeout_s is None else timeout_s
         try:
-            resp = requests.request(method, url, json=json_body, timeout=self.timeout_s)
+            resp = requests.request(
+                method,
+                url,
+                json=json_body,
+                headers=headers,
+                timeout=effective_timeout,
+            )
+        except requests.Timeout as e:
+            log.warning("API 요청 시간 초과: %s %s", method, path)
+            raise ApiConnectionError("API 응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.") from e
         except requests.RequestException as e:
             log.warning("API 서버 연결 실패: %s", type(e).__name__)
             raise ApiConnectionError(
@@ -104,9 +137,23 @@ class FinGraphApiClient:
         data = self._request("GET", f"/drafts/{draft_id}")
         return DraftResponse.model_validate(data)
 
-    def request_draft(self, req: DraftRequest) -> DraftResponse:
-        data = self._request("POST", "/drafts", json_body=req.model_dump(mode="json"))
+    def request_draft(self, req: DraftRequest, access_code: str | None = None) -> DraftResponse:
+        headers = {"X-Access-Code": access_code.strip()} if access_code and access_code.strip() else None
+        timeout = self.live_timeout_s if req.mode == "live" else self.timeout_s
+        data = self._request(
+            "POST",
+            "/drafts",
+            json_body=req.model_dump(mode="json"),
+            headers=headers,
+            timeout_s=timeout,
+        )
         return DraftResponse.model_validate(data)
+
+    def get_evidence(self, draft_id: UUID) -> DraftEvidence:
+        data = self._request("GET", f"/drafts/{draft_id}/evidence")
+        chunks = tuple(_CHUNK_LIST_ADAPTER.validate_python(data.get("chunks", [])))
+        kg_paths = tuple(_KG_PATH_LIST_ADAPTER.validate_python(data.get("kg_paths", [])))
+        return DraftEvidence(chunks=chunks, kg_paths=kg_paths)
 
     def submit_feedback(self, req: FeedbackRequest) -> dict[str, Any]:
         return self._request("POST", "/feedback", json_body=req.model_dump(mode="json"))

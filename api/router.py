@@ -1,6 +1,6 @@
-"""초안 조회·생성(mock)·피드백·애널리스트 목록 FastAPI 라우터.
+"""초안 조회·생성·근거·피드백·애널리스트 목록 FastAPI 라우터.
 
-DB(fingraph.db)와 Agent(fingraph.agent)를 import하지 않고 MockDraftService만 사용한다.
+app.state.draft_service(USE_MOCK=true면 MockDraftService, 기본값은 PipelineDraftService)를 통해 동작한다.
 """
 
 import hmac
@@ -13,9 +13,15 @@ from uuid import UUID
 from fastapi import APIRouter, Header, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict
 
-from api.mock_service import MockDataUnavailableError, MockDraftService
+from api.service import (
+    DraftGenerationError,
+    DraftService,
+    LiveNotSupportedError,
+    QuotaExceededError,
+    ServiceUnavailableError,
+)
 from fingraph.config import AnalystProfile, AppConfig
-from fingraph.schemas import DraftRequest, DraftResponse, FeedbackRequest
+from fingraph.schemas import DraftRequest, DraftResponse, FeedbackRequest, KGPath, RetrievedChunk
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +42,11 @@ class AnalystSummary(_Frozen):
     disclaimer: str
 
 
+class EvidenceResponse(_Frozen):
+    chunks: list[RetrievedChunk]
+    kg_paths: list[KGPath]
+
+
 class FeedbackResponse(_Frozen):
     id: int
     draft_id: UUID
@@ -46,8 +57,8 @@ class FeedbackResponse(_Frozen):
     analyst_edit: str | None
 
 
-def _get_service(request: Request) -> MockDraftService:
-    return request.app.state.mock_service
+def _get_service(request: Request) -> DraftService:
+    return request.app.state.draft_service
 
 
 def _get_analysts(request: Request) -> dict[str, AnalystProfile]:
@@ -96,10 +107,10 @@ def list_analysts(request: Request) -> list[AnalystSummary]:
 def list_drafts(request: Request, as_of: date | None = None) -> list[DraftResponse]:
     try:
         return list(_get_service(request).list_drafts(as_of=as_of))
-    except MockDataUnavailableError as e:
+    except ServiceUnavailableError as e:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="초안 데이터를 불러올 수 없습니다.",
+            detail=str(e),
         ) from e
 
 
@@ -128,22 +139,30 @@ def create_or_get_draft(
     service = _get_service(request)
     if req.mode == "live":
         daily_cap = _get_config(request).demo.daily_cap
-        if not service.has_live_quota(daily_cap):
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="오늘 실시간 생성 호출 상한에 도달했습니다.",
+        try:
+            return service.generate_live_draft(
+                req.analyst_id,
+                req.stock_code,
+                req.fy,
+                req.q,
+                as_of=req.as_of,
+                daily_cap=daily_cap,
             )
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="실시간 생성 파이프라인이 아직 연결되지 않았습니다.",
-        )
+        except QuotaExceededError as e:
+            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e)) from e
+        except LiveNotSupportedError as e:
+            raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(e)) from e
+        except DraftGenerationError as e:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+        except ServiceUnavailableError as e:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)) from e
 
     try:
         draft = service.find_draft(req.analyst_id, req.stock_code, req.fy, req.q, as_of=req.as_of)
-    except MockDataUnavailableError as e:
+    except ServiceUnavailableError as e:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="초안 데이터를 불러올 수 없습니다.",
+            detail=str(e),
         ) from e
 
     if draft is None:
@@ -158,10 +177,10 @@ def create_or_get_draft(
 def get_draft(draft_id: UUID, request: Request) -> DraftResponse:
     try:
         draft = _get_service(request).get_draft(draft_id)
-    except MockDataUnavailableError as e:
+    except ServiceUnavailableError as e:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="초안 데이터를 불러올 수 없습니다.",
+            detail=str(e),
         ) from e
 
     if draft is None:
@@ -170,6 +189,24 @@ def get_draft(draft_id: UUID, request: Request) -> DraftResponse:
             detail="초안을 찾을 수 없습니다.",
         )
     return draft
+
+
+@router.get("/drafts/{draft_id}/evidence", response_model=EvidenceResponse)
+def get_draft_evidence(draft_id: UUID, request: Request) -> EvidenceResponse:
+    try:
+        evidence = _get_service(request).get_evidence(draft_id)
+    except ServiceUnavailableError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(e),
+        ) from e
+
+    if evidence is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="초안을 찾을 수 없습니다.",
+        )
+    return EvidenceResponse(chunks=list(evidence.chunks), kg_paths=list(evidence.kg_paths))
 
 
 @router.post("/feedback", response_model=FeedbackResponse, status_code=status.HTTP_201_CREATED)
@@ -182,10 +219,10 @@ def submit_feedback(req: FeedbackRequest, request: Request) -> FeedbackResponse:
 
     try:
         record = _get_service(request).record_feedback(req)
-    except MockDataUnavailableError as e:
+    except ServiceUnavailableError as e:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="초안 데이터를 불러올 수 없습니다.",
+            detail=str(e),
         ) from e
     except KeyError as e:
         raise HTTPException(

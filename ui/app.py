@@ -1,6 +1,6 @@
 """FinGraph-Agent Streamlit 화면.
 
-구성 순서: 종목 선택 → 리포트 초안 → 실적표 → Verifier 결과.
+구성 순서: 종목 선택(실시간 생성 포함) → 리포트 초안 → 실적표 → Verifier 결과 → 근거 패널.
 FastAPI를 HTTP로만 호출하며, 서버가 꺼져 있으면 오류 안내를 보여준다.
 """
 
@@ -11,11 +11,15 @@ from ui.api_client import (
     AnalystOption,
     ApiConnectionError,
     ApiResponseError,
+    DraftEvidence,
     FinGraphApiClient,
 )
 from ui.formatting import (
     MAX_ANALYST_EDIT_LENGTH,
+    MAX_REGENERATIONS,
     build_quarter_options,
+    format_chunk_card_html,
+    format_kg_path_html,
     format_source_badges_html,
     format_text_html,
     format_verifier_badge,
@@ -23,6 +27,7 @@ from ui.formatting import (
 )
 
 ERROR_TYPES: tuple[str, ...] = ("수치오류", "출처누락", "인과비약", "기타")
+_LIVE_RESULT_KEY = "live_draft_result"
 
 
 def _scenario_label(draft: DraftResponse, index: int) -> str:
@@ -83,6 +88,49 @@ def _render_selection(
     return analyst_id, stock_code, fy, q, selected_preset
 
 
+def _render_live_controls(
+    client: FinGraphApiClient,
+    analyst_id: str,
+    stock_code: str,
+    fy: int,
+    q: int,
+) -> DraftResponse | None:
+    selection_key = (analyst_id, stock_code, fy, q)
+    col_code, col_btn = st.columns([3, 1])
+    with col_code:
+        access_code = st.text_input(
+            "실시간 생성 접근 코드",
+            type="password",
+            placeholder="접근 코드를 입력하면 선택한 종목·분기로 실시간 초안을 생성합니다.",
+        )
+    with col_btn:
+        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+        clicked = st.button("실시간 생성", use_container_width=True)
+
+    if clicked:
+        if not access_code.strip():
+            st.warning("실시간 생성을 실행하려면 접근 코드를 입력해 주세요.")
+        else:
+            req = DraftRequest(analyst_id=analyst_id, stock_code=stock_code, fy=fy, q=q, mode="live")
+            with st.spinner(
+                "실시간 초안을 생성하고 Verifier로 검증하는 중입니다... (로컬 모델은 수 분 걸릴 수 있습니다)"
+            ):
+                try:
+                    live_draft = client.request_draft(req, access_code=access_code)
+                except ApiConnectionError as e:
+                    st.error(str(e))
+                except ApiResponseError as e:
+                    st.error(f"실시간 생성 실패 ({e.status_code}): {e.detail}")
+                else:
+                    st.session_state[_LIVE_RESULT_KEY] = (selection_key, live_draft)
+                    st.success("실시간 초안 생성을 완료했습니다.")
+
+    cached_live = st.session_state.get(_LIVE_RESULT_KEY)
+    if cached_live is not None and cached_live[0] == selection_key:
+        return cached_live[1]
+    return None
+
+
 def _render_draft_section(draft: DraftResponse) -> None:
     sections = split_report_sections(draft.output_md)
 
@@ -129,6 +177,12 @@ def _render_verifier_section(draft: DraftResponse) -> None:
     badge = format_verifier_badge(draft.verifier_report)
     st.subheader("4. Verifier 결과")
     st.markdown(badge.badge_html, unsafe_allow_html=True)
+
+    col_status, col_regen, col_attempts, col_counts = st.columns(4)
+    col_status.metric("검증 상태", badge.label)
+    col_regen.metric("재생성 횟수", f"{badge.regenerations}회 / 최대 {MAX_REGENERATIONS}회")
+    col_attempts.metric("총 시도", f"{badge.attempts}회")
+    col_counts.metric("탐지 / 보정", f"{badge.detected}건 / {badge.corrected}건")
     st.caption(badge.summary)
 
     if badge.status == "warning":
@@ -137,6 +191,39 @@ def _render_verifier_section(draft: DraftResponse) -> None:
             st.warning(f"검증 경고 사유:\n{reason_lines}")
         else:
             st.warning("검증 경고가 발생했습니다.")
+
+
+def _render_evidence_panel(client: FinGraphApiClient, draft: DraftResponse) -> None:
+    st.subheader("5. 근거 패널")
+    try:
+        evidence = client.get_evidence(draft.draft_id)
+    except ApiConnectionError as e:
+        st.error(str(e))
+        return
+    except ApiResponseError as e:
+        st.info(f"근거 정보를 불러오지 못했습니다 ({e.status_code}): {e.detail}")
+        evidence = DraftEvidence()
+
+    tab_chunks, tab_kg = st.tabs(
+        [
+            f"검색 청크 ({len(evidence.chunks)})",
+            f"KG 2-hop 경로 ({len(evidence.kg_paths)})",
+        ]
+    )
+
+    with tab_chunks:
+        if not evidence.chunks:
+            st.info("연결된 근거 청크(RetrievedChunk)가 없습니다.")
+        else:
+            for chunk in evidence.chunks:
+                st.markdown(format_chunk_card_html(chunk), unsafe_allow_html=True)
+
+    with tab_kg:
+        if not evidence.kg_paths:
+            st.info("연결된 KG 2-hop 경로(KGPath)가 없습니다.")
+        else:
+            for path in evidence.kg_paths:
+                st.markdown(format_kg_path_html(path), unsafe_allow_html=True)
 
 
 def _render_feedback_form(client: FinGraphApiClient, draft: DraftResponse) -> None:
@@ -192,30 +279,35 @@ def main() -> None:
         st.stop()
 
     analyst_id, stock_code, fy, q, selected_preset = _render_selection(analysts, all_drafts)
+    live_draft = _render_live_controls(client, analyst_id, stock_code, fy, q)
     st.divider()
 
-    try:
-        if selected_preset is not None:
-            draft = client.get_draft(selected_preset.draft_id)
-        else:
-            draft = client.request_draft(
-                DraftRequest(analyst_id=analyst_id, stock_code=stock_code, fy=fy, q=q, mode="cached")
-            )
-    except ApiConnectionError as e:
-        st.error(str(e))
-        st.stop()
-    except ApiResponseError as e:
-        if e.status_code == 404:
-            st.info(e.detail)
-        else:
-            st.error(f"초안 조회 오류 ({e.status_code}): {e.detail}")
-        st.stop()
+    draft: DraftResponse | None = live_draft
+    if draft is None:
+        try:
+            if selected_preset is not None:
+                draft = client.get_draft(selected_preset.draft_id)
+            else:
+                draft = client.request_draft(
+                    DraftRequest(analyst_id=analyst_id, stock_code=stock_code, fy=fy, q=q, mode="cached")
+                )
+        except ApiConnectionError as e:
+            st.error(str(e))
+            st.stop()
+        except ApiResponseError as e:
+            if e.status_code == 404:
+                st.info(e.detail)
+            else:
+                st.error(f"초안 조회 오류 ({e.status_code}): {e.detail}")
+            st.stop()
 
     _render_draft_section(draft)
     st.divider()
     _render_financial_table(draft)
     st.divider()
     _render_verifier_section(draft)
+    st.divider()
+    _render_evidence_panel(client, draft)
     _render_feedback_form(client, draft)
 
 

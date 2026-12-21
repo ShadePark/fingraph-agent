@@ -21,7 +21,7 @@ from dotenv import load_dotenv
 from fingraph.config import db_params, load_analysts, require_env
 from fingraph.db.repo import upsert_company, upsert_disclosure, upsert_financial
 from fingraph.ingest.dart_client import NO_DATA, DartClient
-from fingraph.ingest.financials import ANNUAL, Q3, Amounts, Report, parse_report, q4_standalone
+from fingraph.ingest.financials import ANNUAL, Q3, Amounts, BasisMismatchError, Report, parse_report, q4_standalone
 from fingraph.ingest.prelim_parser import PrelimParseError, PrelimResult, parse_prelim
 from fingraph.schemas import QuarterRow
 
@@ -101,12 +101,16 @@ def _parse_dt(raw: str) -> date:
 def ingest_confirmed(conn: psycopg.Connection, client: DartClient, corp_code: str, years: range, end: date) -> int:
     periodic = {it["rcept_no"]: it for it in client.list_disclosures(corp_code, date(years.start, 1, 1), end, PERIODIC)}
     q3_reports: dict[int, Report] = {}
+    bases: set[str] = set()
     count = 0
     for year in years:
         for reprt_code in REPRT_CODES:
             rep = _fetch_report(client, corp_code, year, reprt_code)
             if rep is None:
                 continue
+            bases.add(rep.basis)
+            # 정정 보고서가 있으면 fnltt는 정정본 접수번호를 돌려준다(01135941 2024 사업보고서 20250325000491 실측).
+            # 그래서 available_at도 정정 접수일이 되어 정정 값이 원본 접수일로 앞당겨지지 않는다.
             item = periodic.get(rep.rcept_no)
             if item is None:
                 log.warning("%s %d %s 접수번호 %s가 %s까지 정기공시 목록에 없음 → 건너뜀",
@@ -125,6 +129,8 @@ def ingest_confirmed(conn: psycopg.Connection, client: DartClient, corp_code: st
                 log.warning("%s %d 3분기 보고서 없음 → 4분기 미기재", corp_code, year)
                 continue
             count += 1
+    if len(bases) > 1:  # 연결 작성 종목에서 일부 분기만 CFS가 비어 OFS로 대체되면 기준이 섞인다
+        raise BasisMismatchError(f"{corp_code} 확정 재무에 연결·별도 혼용 {sorted(bases)} → 적재 중단(트랜잭션 롤백)")
     return count
 
 
@@ -152,6 +158,16 @@ def ingest_prelims(conn: psycopg.Connection, client: DartClient, corp_code: str,
     return len(chosen)
 
 
+def resolve_coverage(coverage: list[str], mapping: dict[str, tuple[str, str]]) -> list[tuple[str, str, str]]:
+    """(stock_code, corp_code, name). 하나라도 corpCode에 없으면 적재 전에 멈춘다(앞 종목만 커밋되는 것 방지)."""
+    missing = [code for code in coverage if code not in mapping]
+    if missing:
+        raise ValueError(
+            f"corpCode에 없는 종목코드 {missing}: configs/analysts 확인, 또는 data/raw/corpCode.zip 삭제 후 재시도"
+        )
+    return [(code, *mapping[code]) for code in coverage]
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     ap = argparse.ArgumentParser()
@@ -161,13 +177,16 @@ def main() -> None:
 
     load_dotenv()
     client = DartClient(require_env("DART_API_KEY"))
-    mapping = client.corp_codes()
     coverage = [code for profile in load_analysts().values() for code in profile.coverage]
-    log.info("적재 DB: %s, 종목 %d개", os.environ.get("POSTGRES_DB"), len(coverage))
+    targets = resolve_coverage(coverage, client.corp_codes())
+    log.info(
+        "적재 DB: %s, 종목 %d개 (종목 단위로 커밋, 중단되면 같은 명령으로 다시 실행)",
+        os.environ.get("POSTGRES_DB"),
+        len(targets),
+    )
 
     with psycopg.connect(**db_params()) as conn:
-        for stock_code in coverage:
-            corp_code, name = mapping[stock_code]
+        for stock_code, corp_code, name in targets:
             with conn.transaction():
                 upsert_company(conn, corp_code, stock_code, name)
                 n_f = ingest_confirmed(conn, client, corp_code, range(args.from_year, args.end.year + 1), args.end)

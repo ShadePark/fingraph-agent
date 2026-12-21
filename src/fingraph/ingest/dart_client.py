@@ -48,12 +48,19 @@ class DartClient:
             raise DartResponseError(f"{endpoint} {params}: {data.get('status')} {data.get('message')}")
         return data
 
+    @staticmethod
+    def _write(path: Path, content: bytes) -> None:
+        """임시 파일에 쓴 뒤 바꿔 끼운다. 중간에 끊겨도 깨진 캐시가 남지 않는다."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(content)
+        tmp.replace(path)
+
     def _cached(self, path: Path, fetch) -> bytes:
         if path.exists():
             return path.read_bytes()
         content = fetch()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
+        self._write(path, content)
         return content
 
     def corp_codes(self) -> dict[str, tuple[str, str]]:
@@ -75,26 +82,37 @@ class DartClient:
         return out
 
     def list_disclosures(self, corp_code: str, bgn: date, end: date, pblntf_ty: str) -> list[dict]:
-        """공시 목록 전체 페이지. report_nm 앞뒤 공백은 지운다."""
-        name = f"{corp_code}_{pblntf_ty}_{bgn:%Y%m%d}_{end:%Y%m%d}.json"
+        """공시 목록 전체 페이지. report_nm 앞뒤 공백은 지운다.
 
-        def fetch() -> bytes:
-            items: list[dict] = []
-            page = 1
-            while True:
-                params = {"corp_code": corp_code, "bgn_de": f"{bgn:%Y%m%d}", "end_de": f"{end:%Y%m%d}",
-                          "pblntf_ty": pblntf_ty, "page_no": page, "page_count": PAGE_COUNT}  # fmt: skip
-                data = self._json("list.json", params)
-                if data["status"] == NO_DATA:
-                    break
-                items.extend(data["list"])
-                if page >= int(data["total_page"]):
-                    break
-                page += 1
-            return json.dumps(items, ensure_ascii=False).encode("utf-8")
-
-        items = json.loads(self._cached(self._raw / "list" / name, fetch))
+        기간이 끝난(end < 오늘) 비어 있지 않은 결과만 캐시한다. 오늘까지인 목록이나 빈 결과를 캐시하면
+        나중에 접수된 공시가 계속 빠진다.
+        """
+        path = self._raw / "list" / f"{corp_code}_{pblntf_ty}_{bgn:%Y%m%d}_{end:%Y%m%d}.json"
+        if path.exists():
+            items = json.loads(path.read_bytes())
+        else:
+            items = self._fetch_list(corp_code, bgn, end, pblntf_ty)
+            if items and end < date.today():
+                self._write(path, json.dumps(items, ensure_ascii=False).encode("utf-8"))
         return [{**it, "report_nm": it["report_nm"].strip()} for it in items]
+
+    def _fetch_list(self, corp_code: str, bgn: date, end: date, pblntf_ty: str) -> list[dict]:
+        items: list[dict] = []
+        page = 1
+        while True:
+            params = {"corp_code": corp_code, "bgn_de": f"{bgn:%Y%m%d}", "end_de": f"{end:%Y%m%d}",
+                      "pblntf_ty": pblntf_ty, "page_no": page, "page_count": PAGE_COUNT}  # fmt: skip
+            data = self._json("list.json", params)
+            if data["status"] == NO_DATA:
+                return items
+            try:
+                items.extend(data["list"])
+                total_page = int(data["total_page"])
+            except (KeyError, TypeError, ValueError) as e:
+                raise DartResponseError(f"list.json 응답에 list·total_page 필드 없음 ({type(e).__name__})") from e
+            if page >= total_page:
+                return items
+            page += 1
 
     def fnltt(self, corp_code: str, year: int, reprt_code: str, fs_div: str) -> dict:
         """fnlttSinglAcntAll 응답 그대로. status가 "013"이면 아직 제출 전이거나 해당 재무제표가 없다.
@@ -107,8 +125,7 @@ class DartClient:
         params = {"corp_code": corp_code, "bsns_year": str(year), "reprt_code": reprt_code, "fs_div": fs_div}
         data = self._json("fnlttSinglAcntAll.json", params)
         if data["status"] == OK:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            self._write(path, json.dumps(data, ensure_ascii=False).encode("utf-8"))
         return data
 
     def document_html(self, rcept_no: str) -> str:
@@ -118,8 +135,14 @@ class DartClient:
                 raise DartResponseError(f"document {rcept_no} 응답이 ZIP이 아님: {content[:100]!r}")
             return content
 
-        with zipfile.ZipFile(io.BytesIO(self._cached(self._raw / "doc" / f"{rcept_no}.zip", fetch))) as z:
-            names = z.namelist()
-            if len(names) != 1:
-                raise DartResponseError(f"document {rcept_no}: ZIP 안 파일 {len(names)}개")
-            return z.read(names[0]).decode("utf-8")  # meta는 euc-kr이지만 실제 바이트는 UTF-8 (실측)
+        path = self._raw / "doc" / f"{rcept_no}.zip"
+        try:
+            with zipfile.ZipFile(io.BytesIO(self._cached(path, fetch))) as z:
+                names = z.namelist()
+                if len(names) != 1:
+                    raise DartResponseError(f"document {rcept_no}: ZIP 안 파일 {len(names)}개")
+                return z.read(names[0]).decode("utf-8")  # meta는 euc-kr이지만 실제 바이트는 UTF-8 (실측)
+        except zipfile.BadZipFile as e:
+            raise DartResponseError(f"document {rcept_no}: 깨진 ZIP. 캐시 {path.name} 삭제 후 재시도") from e
+        except UnicodeDecodeError as e:
+            raise DartResponseError(f"document {rcept_no}: UTF-8이 아닌 원문 (지원하지 않는 양식)") from e

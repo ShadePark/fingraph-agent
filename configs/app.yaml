@@ -9,3 +9,6 @@ llm:
 embed:
   model: bge-m3
   dim: 1024
+
+demo:
+  daily_cap: 20         # live 생성 하루 호출 상한 (call_quota로 차단). 2026-12-21 사용자 결정

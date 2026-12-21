@@ -15,6 +15,7 @@ dependencies = [
     "uvicorn[standard]",
     "psycopg[binary]>=3",
     "boto3",
+    "streamlit",
 ]
 
 [project.optional-dependencies]

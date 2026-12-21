@@ -43,9 +43,14 @@ class EmbedConfig(_Frozen):
     dim: int = Field(gt=0)
 
 
+class DemoConfig(_Frozen):
+    daily_cap: int = Field(gt=0)  # live 생성 하루 호출 상한. 과금은 이 값이 실제로 막는다 (SPEC 12)
+
+
 class AppConfig(_Frozen):
     llm: LLMConfig
     embed: EmbedConfig
+    demo: DemoConfig
 
 
 class Retrieval(_Frozen):

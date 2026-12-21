@@ -1,0 +1,11 @@
+analyst_id: equipment
+coverage:               # Phase 0 check_prelim 결과: 4Q25~3Q26 잠정실적이 모두 있는 소부장 3종
+  - "042700"            # 한미반도체 (장비, 잠정실적에 지배순이익 없음 → 평가에서 순이익 제외)
+  - "240810"            # 원익IPS (장비)
+  - "005290"            # 동진쎄미켐 (소재)
+template_style: signal_key_step
+focus_kpis: [수주·고객사 CAPEX, 영업이익률]
+tone: "고객사 투자 계획과 납품 일정 중심"
+disclaimer: "증권사 리서치 구조 참고 · AI 초안 (추정치·투자의견 미포함)"
+banned_terms: [매수, 매도, 목표주가, 저평가, 고평가, 상향 여지, 투자의견]
+retrieval: {chunks_top_k: 6, kg_limit: 20}

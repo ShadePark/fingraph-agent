@@ -1,0 +1,10 @@
+analyst_id: memory
+coverage:               # 종목코드는 반드시 따옴표로 감싼다(000660 같은 값은 YAML이 숫자로 읽음)
+  - "005930"            # 삼성전자
+  - "000660"            # SK하이닉스
+template_style: signal_key_step
+focus_kpis: [영업이익률, HBM, DRAM·NAND 업황]
+tone: "수급·가격 사이클 중심, 짧은 단문"
+disclaimer: "증권사 리서치 구조 참고 · AI 초안 (추정치·투자의견 미포함)"
+banned_terms: [매수, 매도, 목표주가, 저평가, 고평가, 상향 여지, 투자의견]
+retrieval: {chunks_top_k: 6, kg_limit: 20}

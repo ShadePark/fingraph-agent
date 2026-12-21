@@ -1,0 +1,60 @@
+# Phase 1: api, postgres(pgvector), ollama(bge-m3 전용). ui는 Phase 6, Neo4j는 Aura(외부).
+# 비밀값은 .env에서 읽는다. 없으면 compose가 바로 멈춘다.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?.env에 POSTGRES_USER 필요}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?.env에 POSTGRES_PASSWORD 필요}
+      POSTGRES_DB: ${POSTGRES_DB:?.env에 POSTGRES_DB 필요}
+    ports:
+      - "127.0.0.1:5432:5432"   # 로컬 수집 스크립트용. 외부에 열지 않는다
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # 빈 볼륨에서 처음 한 번만 실행된다. 스키마를 바꾸면 docker compose down -v 후 다시 올린다
+      - ./src/fingraph/db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      retries: 12
+
+  ollama:
+    image: ollama/ollama:0.40.25
+    # 호스트 포트를 열지 않는다. 로컬에는 Qwen용 Ollama가 이미 11434를 쓴다
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      retries: 12
+
+  ollama-pull:
+    image: ollama/ollama:0.40.25
+    environment:
+      OLLAMA_HOST: ollama:11434
+    entrypoint: ["ollama", "pull", "bge-m3"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      OLLAMA_HOST: http://ollama:11434
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama-pull:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:
+  ollama:

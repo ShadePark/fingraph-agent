@@ -1,0 +1,11 @@
+llm:
+  provider: bedrock
+  bedrock:
+    model_id: null      # Phase 0 preflight_bedrock.py로 콘솔 모델 ID 확인 후 기입
+  ollama:
+    model: qwen2.5:7b
+    num_ctx: 8192       # Ollama 기본 4096으로는 6,319토큰 입력이 잘림 (Phase 0 time_local_llm.py 실측)
+
+embed:
+  model: bge-m3
+  dim: 1024

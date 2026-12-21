@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from eval.baseline import run_baseline
 from fingraph.agent.graph import run_draft
 from fingraph.agent.nodes import Deps
 from fingraph.config import load_analysts
@@ -155,7 +156,11 @@ def test_key_may_cite_the_quarter_filing_and_retrieval_is_saved(db):
                                 "doc_name": "테스트 메모", "doc_date": "2026-10-20", "corp_code": CORP,
                                 "is_synthetic": True}]  # fmt: skip
     assert saved["kg_paths"] == [["KR:000660", "SUPPLIES_TO", "EXT:CUSTOMER_A",
-                                  "EXT:CUSTOMER_A", "SUPPLIES_TO", "EXT:CUSTOMER_B"]]  # fmt: skip
+                                  "EXT:CUSTOMER_A", "SUPPLIES_TO", "EXT:CUSTOMER_B", True]]  # fmt: skip
+    assert saved["kg_evidence"][0]["edges"][0] == {
+        "source": "KR:000660", "relation": "SUPPLIES_TO", "target": "EXT:CUSTOMER_A",
+        "source_doc": "SYN_memo_test.md", "source_date": "2026-10-20", "evidence": "테스트 관계", "is_synthetic": True,
+    }  # fmt: skip
     assert "20261028800036" in saved["filings"]
 
 
@@ -172,3 +177,29 @@ def test_schema_invalid_output_is_retried_once(db):
     state = run_draft(deps(db, llm), "memory", STOCK, 2026, 3)
 
     assert len(llm.users) == 2 and state["report"].attempts == 1
+
+
+# --- Baseline (SPEC 9.2): 같은 청크·같은 양식, SQL 값·KG·Verifier 없음
+class FakeTextLLM:
+    def __init__(self, text: str) -> None:
+        self.text, self.users, self.schemas = text, [], []
+
+    def generate(self, system, user, json_schema, temperature=0.0, max_tokens=1500) -> LLMResult:
+        self.users.append(user)
+        self.schemas.append(json_schema)
+        return LLMResult(self.text, None, "fake-model", 1, 10, 10)
+
+
+def test_baseline_gets_only_chunks_and_saves_markdown_without_verifier(db):
+    md = json.loads((FIX / "mock_response.json").read_text(encoding="utf-8"))[0]["output_md"]
+    llm = FakeTextLLM(f"```markdown\n{md}\n```")
+
+    result = run_baseline(deps(db, llm), "memory", STOCK, 2026, 3, date(2026, 10, 28))
+
+    assert llm.schemas == [None]
+    assert "| 구분 | 3Q25 | 2Q26 | 3Q26P | QoQ | YoY |" in llm.users[0]
+    assert "83,334" not in llm.users[0] and "SYN_memo_test.md" in llm.users[0]  # SQL 값은 주입하지 않는다
+    assert result["output_md"].startswith("# SK하이닉스") and result["report"] is None
+    row = db.execute("SELECT pipeline, prompt_version, verifier_report, output_json, retrieval->'kg_paths' "
+                     "FROM drafts WHERE draft_id = %s", (result["draft_id"],)).fetchone()  # fmt: skip
+    assert row == ("baseline", "baseline_v1", None, None, [])

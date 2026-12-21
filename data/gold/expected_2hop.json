@@ -1,0 +1,33 @@
+{
+  "_note": "2-hop 정답 초안. Claude가 SYN_001~003 메모 원문만 읽고 손으로 썼다(triples.json·Neo4j·KG 코드 미열람). 경로는 [기준 기업, 관계1, 중간, 관계2, 끝]이고 관계 방향은 SPEC 5장 2-hop 조회처럼 무방향으로 본다. 두 관계의 메모 날짜가 모두 문항 as_of 이전인 경로만 넣었다. 사용자 확인 전 초안.",
+  "_edges_from_memos": [
+    {"memo": "SYN_001.md", "doc_date": "2026-03-18", "edge": ["한미반도체", "SUPPLIES_TO", "SK하이닉스"], "text": "042700은 000660에 HBM 적층용 본딩 장비를 공급한다."},
+    {"memo": "SYN_001.md", "doc_date": "2026-03-18", "edge": ["SK하이닉스", "COMPETES_WITH", "삼성전자"], "text": "000660은 HBM 공급 계약을 두고 005930과 경쟁한다."},
+    {"memo": "SYN_002.md", "doc_date": "2026-06-17", "edge": ["원익IPS", "SUPPLIES_TO", "삼성전자"], "text": "240810은 005930에 박막 증착 장비를 공급한다."},
+    {"memo": "SYN_002.md", "doc_date": "2026-06-17", "edge": ["박막 증착 장비 반입 지연", "AFFECTS", "시험 가동 일정"], "text": "박막 증착 장비의 반입 지연은 시험 가동 일정에 영향을 준다.", "excluded": "회사와 직접 이어지지 않아 2-hop 경로에 넣지 않음(사용자 확인 필요)"},
+    {"memo": "SYN_003.md", "doc_date": "2026-09-16", "edge": ["동진쎄미켐", "SUPPLIES_TO", "삼성전자"], "text": "005290은 005930에 노광용 감광재를 공급한다."},
+    {"memo": "SYN_003.md", "doc_date": "2026-09-16", "edge": ["노광용 감광재 조성 변경", "AFFECTS", "노광 공정"], "text": "노광용 감광재의 조성 변경은 노광 공정에 영향을 준다.", "excluded": "회사와 직접 이어지지 않아 2-hop 경로에 넣지 않음(사용자 확인 필요)"}
+  ],
+  "questions": [
+    {"stock_code": "042700", "fy": 2025, "q": 4, "paths": [], "sources": [], "why": "as_of 2026-02-06 < 첫 메모 2026-03-18"},
+    {"stock_code": "042700", "fy": 2026, "q": 1, "paths": [["한미반도체", "SUPPLIES_TO", "SK하이닉스", "COMPETES_WITH", "삼성전자"]], "sources": ["SYN_001.md"]},
+    {"stock_code": "042700", "fy": 2026, "q": 2, "paths": [["한미반도체", "SUPPLIES_TO", "SK하이닉스", "COMPETES_WITH", "삼성전자"]], "sources": ["SYN_001.md"]},
+    {"stock_code": "042700", "fy": 2026, "q": 3, "paths": [["한미반도체", "SUPPLIES_TO", "SK하이닉스", "COMPETES_WITH", "삼성전자"]], "sources": ["SYN_001.md"]},
+    {"stock_code": "240810", "fy": 2025, "q": 4, "paths": [], "sources": [], "why": "as_of 2026-02-25 < 첫 메모 2026-03-18"},
+    {"stock_code": "240810", "fy": 2026, "q": 1, "paths": [], "sources": [], "why": "원익IPS 관계(SYN_002 2026-06-17)가 as_of 2026-05-08 이후"},
+    {"stock_code": "240810", "fy": 2026, "q": 2, "paths": [["원익IPS", "SUPPLIES_TO", "삼성전자", "COMPETES_WITH", "SK하이닉스"]], "sources": ["SYN_001.md", "SYN_002.md"]},
+    {"stock_code": "240810", "fy": 2026, "q": 3, "paths": [["원익IPS", "SUPPLIES_TO", "삼성전자", "COMPETES_WITH", "SK하이닉스"], ["원익IPS", "SUPPLIES_TO", "삼성전자", "SUPPLIES_TO", "동진쎄미켐"]], "sources": ["SYN_001.md", "SYN_002.md", "SYN_003.md"]},
+    {"stock_code": "005290", "fy": 2025, "q": 4, "paths": [], "sources": [], "why": "as_of 2026-02-26 < 첫 메모 2026-03-18"},
+    {"stock_code": "005290", "fy": 2026, "q": 1, "paths": [], "sources": [], "why": "동진쎄미켐 관계(SYN_003 2026-09-16)가 as_of 2026-05-07 이후"},
+    {"stock_code": "005290", "fy": 2026, "q": 2, "paths": [], "sources": [], "why": "동진쎄미켐 관계(SYN_003 2026-09-16)가 as_of 2026-08-06 이후"},
+    {"stock_code": "005290", "fy": 2026, "q": 3, "paths": [["동진쎄미켐", "SUPPLIES_TO", "삼성전자", "COMPETES_WITH", "SK하이닉스"], ["동진쎄미켐", "SUPPLIES_TO", "삼성전자", "SUPPLIES_TO", "원익IPS"]], "sources": ["SYN_001.md", "SYN_002.md", "SYN_003.md"]},
+    {"stock_code": "005930", "fy": 2025, "q": 4, "paths": [], "sources": [], "why": "as_of 2026-01-29 < 첫 메모 2026-03-18"},
+    {"stock_code": "005930", "fy": 2026, "q": 1, "paths": [["삼성전자", "COMPETES_WITH", "SK하이닉스", "SUPPLIES_TO", "한미반도체"]], "sources": ["SYN_001.md"]},
+    {"stock_code": "005930", "fy": 2026, "q": 2, "paths": [["삼성전자", "COMPETES_WITH", "SK하이닉스", "SUPPLIES_TO", "한미반도체"]], "sources": ["SYN_001.md"], "why": "원익IPS 공급(SYN_002 2026-06-17)은 as_of 2026-07-30 이전이지만 원익IPS에서 더 이어지는 관계가 없어 2-hop 아님"},
+    {"stock_code": "005930", "fy": 2026, "q": 3, "paths": [["삼성전자", "COMPETES_WITH", "SK하이닉스", "SUPPLIES_TO", "한미반도체"]], "sources": ["SYN_001.md"], "why": "원익IPS·동진쎄미켐은 삼성전자와 1-hop이고 더 이어지는 관계가 없어 2-hop 아님"},
+    {"stock_code": "000660", "fy": 2025, "q": 4, "paths": [], "sources": [], "why": "as_of 2026-01-28 < 첫 메모 2026-03-18"},
+    {"stock_code": "000660", "fy": 2026, "q": 1, "paths": [], "sources": [], "why": "as_of 2026-04-23에는 SYN_001 관계 2개뿐이고, 삼성전자·한미반도체에서 더 이어지는 관계가 없음"},
+    {"stock_code": "000660", "fy": 2026, "q": 2, "paths": [["SK하이닉스", "COMPETES_WITH", "삼성전자", "SUPPLIES_TO", "원익IPS"]], "sources": ["SYN_001.md", "SYN_002.md"]},
+    {"stock_code": "000660", "fy": 2026, "q": 3, "paths": [["SK하이닉스", "COMPETES_WITH", "삼성전자", "SUPPLIES_TO", "원익IPS"], ["SK하이닉스", "COMPETES_WITH", "삼성전자", "SUPPLIES_TO", "동진쎄미켐"]], "sources": ["SYN_001.md", "SYN_002.md", "SYN_003.md"]}
+  ]
+}

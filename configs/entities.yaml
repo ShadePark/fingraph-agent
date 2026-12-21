@@ -1,0 +1,28 @@
+# 상장사 종목코드와 명칭은 configs/analysts의 커버리지 기준
+- canonical_id: KR:042700
+  kind: Company
+  aliases: ["042700", 한미반도체]
+- canonical_id: KR:000660
+  kind: Company
+  aliases: ["000660", SK하이닉스, SK 하이닉스, 하이닉스, SK hynix]
+- canonical_id: KR:005930
+  kind: Company
+  aliases: ["005930", 삼성전자]
+- canonical_id: KR:240810
+  kind: Company
+  aliases: ["240810", 원익IPS]
+- canonical_id: KR:005290
+  kind: Company
+  aliases: ["005290", 동진쎄미켐]
+- canonical_id: EVENT:DEPOSITION_DELIVERY_DELAY
+  kind: Event
+  aliases: [박막 증착 장비의 반입 지연]
+- canonical_id: EVENT:TRIAL_SCHEDULE
+  kind: Event
+  aliases: [시험 가동 일정]
+- canonical_id: EVENT:RESIST_FORMULATION_CHANGE
+  kind: Event
+  aliases: [노광용 감광재의 조성 변경]
+- canonical_id: PROCESS:LITHOGRAPHY
+  kind: Process
+  aliases: [노광 공정]

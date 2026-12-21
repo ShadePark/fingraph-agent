@@ -52,3 +52,8 @@ def test_get_quarterly_signature_is_fixed():
 @pytest.mark.parametrize(("name", "ok"), [("fingraph_test", True), ("fingraph", False), ("test_fingraph", False)])
 def test_only_db_names_ending_with_test_are_allowed(name, ok):
     assert is_test_db(name) is ok
+
+
+def test_get_quarterly_rejects_missing_as_of_instead_of_returning_empty():
+    with pytest.raises(ValueError, match="as_of"):
+        get_quarterly(None, "00164779", None)  # type: ignore[arg-type]

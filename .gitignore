@@ -1,0 +1,14 @@
+# 비밀값
+.env
+*.pem
+
+# 원문 캐시 (SPEC 3장)
+data/raw/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/

@@ -6,8 +6,9 @@
 import html
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
 
-from fingraph.schemas import VerifierReport
+from fingraph.schemas import DraftResponse, VerifierReport
 
 MOCK_MARKER = "[MOCK]"
 SYNTHETIC_PREFIX = "SYN_"
@@ -15,6 +16,8 @@ SYNTHETIC_LABEL = "(가상)"
 TABLE_HEADING = "### 분기 연결 실적 추이"
 CONTEXT_HEADING = "### 밸류체인 영향 및 주요 맥락"
 WARNING_PREFIX = "Verifier 경고"
+RECENT_QUARTER_COUNT = 4
+MAX_ANALYST_EDIT_LENGTH = 2000
 
 
 @dataclass(frozen=True)
@@ -23,7 +26,6 @@ class ReportSections:
 
     title: str
     disclaimer: str
-    warning_banner: str | None
     table_md: str
     sources_line: str
 
@@ -78,22 +80,47 @@ def format_source_badges_html(source_ids: Sequence[str]) -> str:
     return "".join(parts)
 
 
+def build_quarter_options(
+    drafts: Sequence[DraftResponse],
+    analyst_id: str,
+    stock_code: str,
+    *,
+    today: date | None = None,
+    recent_count: int = RECENT_QUARTER_COUNT,
+) -> list[tuple[int, int]]:
+    """보유 초안의 분기를 우선 두고, 최근 분기 목록은 기준 날짜에서 동적으로 계산한다."""
+    matched = sorted(
+        {(d.fy, d.q) for d in drafts if d.analyst_id == analyst_id and d.stock_code == stock_code},
+        reverse=True,
+    )
+    ref = today or date.today()
+    year = ref.year
+    quarter = (ref.month - 1) // 3 + 1
+    recent: list[tuple[int, int]] = []
+    for _ in range(recent_count):
+        recent.append((year, quarter))
+        if quarter == 1:
+            year -= 1
+            quarter = 4
+        else:
+            quarter -= 1
+
+    return list(dict.fromkeys([*matched, *recent]))
+
+
 def split_report_sections(output_md: str) -> ReportSections:
     """output_md에서 제목·면책 문구·실적표·맥락 출처 줄을 원형 그대로 분리한다."""
     lines = output_md.splitlines()
     title = ""
     disclaimer = ""
-    warning_banner: str | None = None
 
     for line in lines:
         stripped = line.strip()
         if not title and stripped.startswith("# "):
             title = stripped[2:].strip()
-        elif stripped.startswith("> "):
+        elif not disclaimer and stripped.startswith("> "):
             quote_body = stripped[2:].strip()
-            if quote_body.startswith(WARNING_PREFIX) and warning_banner is None:
-                warning_banner = quote_body
-            elif not disclaimer:
+            if not quote_body.startswith(WARNING_PREFIX):
                 disclaimer = quote_body
 
     table_md = _extract_section(lines, TABLE_HEADING)
@@ -103,7 +130,6 @@ def split_report_sections(output_md: str) -> ReportSections:
     return ReportSections(
         title=title,
         disclaimer=disclaimer,
-        warning_banner=warning_banner,
         table_md=table_md,
         sources_line=sources_line,
     )

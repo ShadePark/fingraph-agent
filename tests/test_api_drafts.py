@@ -1,15 +1,17 @@
 """MockDraftService 및 FastAPI 초안·피드백 라우터 단위 테스트."""
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import UUID
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from api import main, router
+from api import main, mock_service, router
 from api.mock_service import MockDraftService
-from fingraph.schemas import DraftResponse
+from fingraph.schemas import DraftResponse, FeedbackRequest
 
 pytestmark = pytest.mark.unit
 
@@ -214,3 +216,135 @@ def test_mock_service_get_draft_accepts_uuid_object():
 
     assert draft is not None
     assert draft.stock_code == "000660"
+
+
+def test_app_starts_and_health_succeeds_when_mock_file_missing(monkeypatch, tmp_path):
+    missing_path = tmp_path / "missing_mock.json"
+    monkeypatch.setattr(main, "load_dotenv", lambda: None)
+    monkeypatch.setattr(mock_service, "DEFAULT_MOCK_PATH", missing_path)
+    monkeypatch.setattr(main, "check_db", lambda params: main.OK)
+    monkeypatch.setattr(main, "check_ollama", lambda host, model: main.OK)
+    for name, value in {
+        "POSTGRES_USER": "u",
+        "POSTGRES_PASSWORD": "p",
+        "POSTGRES_DB": "d",
+        "OLLAMA_HOST": "http://ollama:11434",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    with TestClient(main.app) as c:
+        health_resp = c.get("/health")
+        drafts_resp = c.get("/drafts")
+        post_resp = c.post(
+            "/drafts",
+            json={"analyst_id": "memory", "stock_code": "000660", "fy": 2026, "q": 3, "mode": "cached"},
+        )
+
+    assert health_resp.status_code == 200
+    assert drafts_resp.status_code == 503
+    assert post_resp.status_code == 503
+    assert str(missing_path) not in drafts_resp.text
+    assert "missing_mock.json" not in post_resp.text
+
+
+def test_post_drafts_live_non_ascii_access_code_returns_403_not_500(client, monkeypatch):
+    monkeypatch.setenv(router.ACCESS_CODE_ENV, "한글비밀코드")
+    payload = {"analyst_id": "memory", "stock_code": "000660", "fy": 2026, "q": 3, "mode": "live"}
+
+    resp = client.post("/drafts", json=payload, headers={"X-Access-Code": "wrong-code"})
+
+    assert resp.status_code == 403
+    assert "한글비밀코드" not in resp.text
+    with pytest.raises(HTTPException) as exc_info:
+        router._verify_access_code("한글접근코드")
+    assert exc_info.value.status_code == 403
+
+
+def test_post_drafts_live_checks_access_code_before_coverage_validation(client, monkeypatch):
+    monkeypatch.setenv(router.ACCESS_CODE_ENV, "secret-code")
+    # equipment의 coverage 밖 종목이지만, live는 인증을 먼저 확인해야 coverage 유출을 막는다
+    payload = {"analyst_id": "equipment", "stock_code": "000660", "fy": 2026, "q": 3, "mode": "live"}
+
+    missing_resp = client.post("/drafts", json=payload)
+    wrong_resp = client.post("/drafts", json=payload, headers={"X-Access-Code": "wrong"})
+
+    assert missing_resp.status_code == 401
+    assert wrong_resp.status_code == 403
+
+
+def test_post_drafts_live_returns_429_when_daily_cap_reached(client, monkeypatch):
+    monkeypatch.setenv(router.ACCESS_CODE_ENV, "secret-code")
+    cap = main.app.state.config.demo.daily_cap
+    service = main.app.state.mock_service
+    for _ in range(cap):
+        service.consume_live_quota(cap)
+
+    payload = {"analyst_id": "memory", "stock_code": "000660", "fy": 2026, "q": 3, "mode": "live"}
+    resp = client.post("/drafts", json=payload, headers={"X-Access-Code": "secret-code"})
+
+    assert resp.status_code == 429
+
+
+def test_post_drafts_cached_blocks_future_draft_after_as_of(client):
+    # mock_response.json의 as_of는 2026-10-28
+    before_payload = {
+        "analyst_id": "memory",
+        "stock_code": "000660",
+        "fy": 2026,
+        "q": 3,
+        "as_of": "2026-10-27",
+        "mode": "cached",
+    }
+    same_day_payload = {**before_payload, "as_of": "2026-10-28"}
+
+    before_resp = client.post("/drafts", json=before_payload)
+    same_day_resp = client.post("/drafts", json=same_day_payload)
+
+    assert before_resp.status_code == 404
+    assert same_day_resp.status_code == 200
+
+
+def test_get_drafts_filters_by_as_of_query_param(client):
+    before_resp = client.get("/drafts", params={"as_of": "2026-10-27"})
+    on_day_resp = client.get("/drafts", params={"as_of": "2026-10-28"})
+
+    assert before_resp.status_code == 200
+    assert before_resp.json() == []
+    assert on_day_resp.status_code == 200
+    assert len(on_day_resp.json()) == 2
+
+
+def test_post_drafts_live_returns_503_when_access_code_env_unset(client, monkeypatch):
+    monkeypatch.delenv(router.ACCESS_CODE_ENV, raising=False)
+    payload = {"analyst_id": "memory", "stock_code": "000660", "fy": 2026, "q": 3, "mode": "live"}
+
+    resp = client.post("/drafts", json=payload, headers={"X-Access-Code": "any-code"})
+
+    assert resp.status_code == 503
+
+
+def test_mock_service_record_feedback_assigns_unique_ids_concurrently():
+    service = MockDraftService()
+    req = FeedbackRequest(draft_id=UUID(PASS_DRAFT_ID), is_approved=True)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        records = list(pool.map(lambda _: service.record_feedback(req), range(40)))
+
+    assert hasattr(service, "_lock")
+    assert sorted(r.id for r in records) == list(range(1, 41))
+
+
+def test_post_feedback_enforces_analyst_edit_max_length(client):
+    too_long = {
+        "draft_id": PASS_DRAFT_ID,
+        "is_approved": False,
+        "error_type": "기타",
+        "analyst_edit": "가" * (router.MAX_ANALYST_EDIT_LENGTH + 1),
+    }
+    at_limit = {**too_long, "analyst_edit": "가" * router.MAX_ANALYST_EDIT_LENGTH}
+
+    long_resp = client.post("/feedback", json=too_long)
+    ok_resp = client.post("/feedback", json=at_limit)
+
+    assert long_resp.status_code == 422
+    assert ok_resp.status_code == 201

@@ -3,6 +3,7 @@
 mock_service로 폴백하지 않고 FastAPI 서버와 HTTP로만 통신한다.
 """
 
+import logging
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -12,6 +13,8 @@ import requests
 from pydantic import TypeAdapter
 
 from fingraph.schemas import DraftRequest, DraftResponse, FeedbackRequest
+
+log = logging.getLogger(__name__)
 
 DEFAULT_API_BASE_URL = "http://localhost:8000"
 API_BASE_URL_ENV = "API_BASE_URL"
@@ -68,8 +71,9 @@ class FinGraphApiClient:
         try:
             resp = requests.request(method, url, json=json_body, timeout=self.timeout_s)
         except requests.RequestException as e:
+            log.warning("API 서버 연결 실패: %s", type(e).__name__)
             raise ApiConnectionError(
-                f"FastAPI 서버({self.base_url})에 연결할 수 없습니다. API 서버 실행 상태를 확인해 주세요."
+                "API 서버에 연결할 수 없습니다. 백엔드 API 서버가 실행 중인지 확인해 주세요."
             ) from e
 
         if resp.status_code >= 400:

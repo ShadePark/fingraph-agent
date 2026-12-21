@@ -4,18 +4,23 @@ DB(fingraph.db)와 Agent(fingraph.agent)를 import하지 않고 MockDraftService
 """
 
 import hmac
+import logging
 import os
+from datetime import date
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict
 
-from api.mock_service import MockDraftService
-from fingraph.config import AnalystProfile
+from api.mock_service import MockDataUnavailableError, MockDraftService
+from fingraph.config import AnalystProfile, AppConfig
 from fingraph.schemas import DraftRequest, DraftResponse, FeedbackRequest
 
+log = logging.getLogger(__name__)
+
 ACCESS_CODE_ENV = "DEMO_ACCESS_CODE"
+MAX_ANALYST_EDIT_LENGTH = 2000
 
 router = APIRouter()
 
@@ -49,14 +54,24 @@ def _get_analysts(request: Request) -> dict[str, AnalystProfile]:
     return request.app.state.analysts
 
 
+def _get_config(request: Request) -> AppConfig:
+    return request.app.state.config
+
+
 def _verify_access_code(access_code: str | None) -> None:
+    expected = os.environ.get(ACCESS_CODE_ENV, "").strip()
+    if not expected:
+        log.warning("%s 환경변수가 설정되지 않아 실시간 생성을 차단함", ACCESS_CODE_ENV)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="실시간 생성 접근 코드가 서버에 설정되지 않았습니다.",
+        )
     if not access_code or not access_code.strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="실시간 생성에는 X-Access-Code 헤더가 필요합니다.",
         )
-    expected = os.environ.get(ACCESS_CODE_ENV, "").strip()
-    if not expected or not hmac.compare_digest(access_code.strip(), expected):
+    if not hmac.compare_digest(access_code.strip().encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="유효하지 않은 접근 코드입니다.",
@@ -78,8 +93,14 @@ def list_analysts(request: Request) -> list[AnalystSummary]:
 
 
 @router.get("/drafts", response_model=list[DraftResponse])
-def list_drafts(request: Request) -> list[DraftResponse]:
-    return list(_get_service(request).list_drafts())
+def list_drafts(request: Request, as_of: date | None = None) -> list[DraftResponse]:
+    try:
+        return list(_get_service(request).list_drafts(as_of=as_of))
+    except MockDataUnavailableError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="초안 데이터를 불러올 수 없습니다.",
+        ) from e
 
 
 @router.post("/drafts", response_model=DraftResponse)
@@ -88,6 +109,9 @@ def create_or_get_draft(
     request: Request,
     x_access_code: Annotated[str | None, Header(alias="X-Access-Code")] = None,
 ) -> DraftResponse:
+    if req.mode == "live":
+        _verify_access_code(x_access_code)
+
     analysts = _get_analysts(request)
     profile = analysts.get(req.analyst_id)
     if profile is None:
@@ -101,14 +125,27 @@ def create_or_get_draft(
             detail="해당 애널리스트의 커버 종목이 아닙니다.",
         )
 
+    service = _get_service(request)
     if req.mode == "live":
-        _verify_access_code(x_access_code)
+        daily_cap = _get_config(request).demo.daily_cap
+        if not service.has_live_quota(daily_cap):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="오늘 실시간 생성 호출 상한에 도달했습니다.",
+            )
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="실시간 생성 파이프라인과 일일 상한 설정이 아직 연결되지 않았습니다.",
+            detail="실시간 생성 파이프라인이 아직 연결되지 않았습니다.",
         )
 
-    draft = _get_service(request).find_draft(req.analyst_id, req.stock_code, req.fy, req.q)
+    try:
+        draft = service.find_draft(req.analyst_id, req.stock_code, req.fy, req.q, as_of=req.as_of)
+    except MockDataUnavailableError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="초안 데이터를 불러올 수 없습니다.",
+        ) from e
+
     if draft is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -119,7 +156,14 @@ def create_or_get_draft(
 
 @router.get("/drafts/{draft_id}", response_model=DraftResponse)
 def get_draft(draft_id: UUID, request: Request) -> DraftResponse:
-    draft = _get_service(request).get_draft(draft_id)
+    try:
+        draft = _get_service(request).get_draft(draft_id)
+    except MockDataUnavailableError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="초안 데이터를 불러올 수 없습니다.",
+        ) from e
+
     if draft is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -130,13 +174,25 @@ def get_draft(draft_id: UUID, request: Request) -> DraftResponse:
 
 @router.post("/feedback", response_model=FeedbackResponse, status_code=status.HTTP_201_CREATED)
 def submit_feedback(req: FeedbackRequest, request: Request) -> FeedbackResponse:
+    if req.analyst_edit is not None and len(req.analyst_edit) > MAX_ANALYST_EDIT_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"수정 의견은 최대 {MAX_ANALYST_EDIT_LENGTH}자까지 입력할 수 있습니다.",
+        )
+
     try:
         record = _get_service(request).record_feedback(req)
+    except MockDataUnavailableError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="초안 데이터를 불러올 수 없습니다.",
+        ) from e
     except KeyError as e:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="대상 초안을 찾을 수 없습니다.",
         ) from e
+
     return FeedbackResponse(
         id=record.id,
         draft_id=record.draft_id,

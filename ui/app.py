@@ -12,16 +12,16 @@ from ui.api_client import (
     ApiConnectionError,
     ApiResponseError,
     FinGraphApiClient,
-    resolve_api_base_url,
 )
 from ui.formatting import (
+    MAX_ANALYST_EDIT_LENGTH,
+    build_quarter_options,
     format_source_badges_html,
     format_text_html,
     format_verifier_badge,
     split_report_sections,
 )
 
-DEFAULT_QUARTER_OPTIONS: tuple[tuple[int, int], ...] = ((2026, 3), (2026, 2), (2026, 1), (2025, 4))
 ERROR_TYPES: tuple[str, ...] = ("수치오류", "출처누락", "인과비약", "기타")
 
 
@@ -56,11 +56,7 @@ def _render_selection(
     with col_stock:
         stock_code = st.selectbox("종목코드", options=list(selected_analyst.coverage), index=default_stock_idx)
 
-    matched_quarters = sorted(
-        {(d.fy, d.q) for d in all_drafts if d.analyst_id == analyst_id and d.stock_code == stock_code},
-        reverse=True,
-    )
-    quarter_options = list(dict.fromkeys([*matched_quarters, *DEFAULT_QUARTER_OPTIONS]))
+    quarter_options = build_quarter_options(all_drafts, analyst_id, stock_code)
     with col_quarter:
         fy, q = st.selectbox(
             "분기",
@@ -148,7 +144,11 @@ def _render_feedback_form(client: FinGraphApiClient, draft: DraftResponse) -> No
         with st.form(key=f"feedback_form_{draft.draft_id}"):
             is_approved = st.checkbox("초안 승인", value=True)
             selected_error = st.selectbox("오류 유형 (선택)", options=["없음", *ERROR_TYPES])
-            analyst_edit = st.text_area("애널리스트 수정 메모 (선택)", placeholder="수정 의견을 입력하세요.")
+            analyst_edit = st.text_area(
+                "애널리스트 수정 메모 (선택)",
+                placeholder="수정 의견을 입력하세요.",
+                max_chars=MAX_ANALYST_EDIT_LENGTH,
+            )
             submitted = st.form_submit_button("피드백 저장")
 
         if submitted:
@@ -175,18 +175,13 @@ def main() -> None:
     st.set_page_config(page_title="FinGraph-Agent 실적 코멘트", layout="wide")
     st.title("FinGraph-Agent 실적 코멘트 초안")
 
-    api_url = resolve_api_base_url()
-    client = FinGraphApiClient(base_url=api_url)
+    client = FinGraphApiClient()
 
     try:
         analysts = client.list_analysts()
         all_drafts = client.list_drafts()
     except ApiConnectionError as e:
-        st.error(
-            f"{e}\n\n"
-            f"- 현재 API 주소(`API_BASE_URL`): `{api_url}`\n"
-            "- 실행 예시: `.venv\\Scripts\\python -m uvicorn api.main:app --reload`"
-        )
+        st.error(f"{e}\n\n백엔드 FastAPI 서버를 먼저 실행한 뒤 화면을 새로고침해 주세요.")
         st.stop()
     except ApiResponseError as e:
         st.error(f"API 응답 오류 ({e.status_code}): {e.detail}")

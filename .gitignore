@@ -1,5 +1,7 @@
 # 비밀값
 .env
+.env.*
+!.env.example
 *.pem
 
 # 원문 캐시 (SPEC 3장)

@@ -45,6 +45,7 @@ log = logging.getLogger(__name__)
 
 DB_CONNECT_TIMEOUT_S = 5
 _KG_TUPLE_LEN = 6
+_KG_TUPLE_WITH_FLAG_LEN = 7
 
 _SELECT_DRAFT_BASE = """
 SELECT d.draft_id, d.analyst_id, c.stock_code, d.fiscal_year, d.quarter,
@@ -69,7 +70,7 @@ _FIND_DRAFT_AS_OF_SQL = (
 )
 
 _SELECT_DRAFT_RETRIEVAL_SQL = "SELECT retrieval, as_of FROM drafts WHERE draft_id = %s"
-_SELECT_CHUNK_TEXTS_SQL = "SELECT chunk_id, text FROM chunks WHERE chunk_id = ANY(%s)"
+_SELECT_CHUNK_TEXTS_SQL = "SELECT chunk_id, text FROM chunks WHERE chunk_id = ANY(%s) AND doc_date <= %s"
 
 _RESERVE_QUOTA_SQL = """
 INSERT INTO call_quota (day, count)
@@ -117,21 +118,24 @@ def _row_to_draft_response(row: dict[str, Any]) -> DraftResponse:
     )
 
 
-def _fetch_chunk_texts(conn: Any, raw_chunks: list[dict[str, Any]]) -> dict[int, str]:
+def _fetch_chunk_texts(conn: Any, raw_chunks: list[dict[str, Any]], draft_as_of: date) -> dict[int, str]:
     missing_ids = [
         item["chunk_id"] for item in raw_chunks if isinstance(item.get("chunk_id"), int) and not item.get("text")
     ]
     if not missing_ids:
         return {}
-    rows = conn.execute(_SELECT_CHUNK_TEXTS_SQL, (missing_ids,)).fetchall()
+    rows = conn.execute(_SELECT_CHUNK_TEXTS_SQL, (missing_ids, draft_as_of)).fetchall()
     return {int(row[0]): str(row[1]) for row in rows}
 
 
 def _parse_kg_path(item: Any, draft_as_of: date) -> KGPath:
     if isinstance(item, dict):
         return KGPath.model_validate(item)
-    if isinstance(item, (list, tuple)) and len(item) == _KG_TUPLE_LEN:
-        s1, r1, t1, s2, r2, t2 = item
+    if isinstance(item, (list, tuple)) and len(item) in (_KG_TUPLE_LEN, _KG_TUPLE_WITH_FLAG_LEN):
+        s1, r1, t1, s2, r2, t2 = item[:_KG_TUPLE_LEN]
+        # 6원소 저장 형식(nodes._retrieval_record)에는 is_synthetic이 생략되어 있어
+        # 가상 메모 기반 경로가 실제 자료처럼 보이지 않도록 보수적으로 is_synthetic=True로 복원한다(SPEC 10장).
+        is_synthetic = bool(item[6]) if len(item) == _KG_TUPLE_WITH_FLAG_LEN else True
         return KGPath(
             edges=(
                 KGEdge(
@@ -141,7 +145,7 @@ def _parse_kg_path(item: Any, draft_as_of: date) -> KGPath:
                     source_doc="",
                     source_date=draft_as_of,
                     evidence="",
-                    is_synthetic=False,
+                    is_synthetic=is_synthetic,
                 ),
                 KGEdge(
                     source=s2,
@@ -150,7 +154,7 @@ def _parse_kg_path(item: Any, draft_as_of: date) -> KGPath:
                     source_doc="",
                     source_date=draft_as_of,
                     evidence="",
-                    is_synthetic=False,
+                    is_synthetic=is_synthetic,
                 ),
             )
         )
@@ -158,13 +162,13 @@ def _parse_kg_path(item: Any, draft_as_of: date) -> KGPath:
 
 
 def _parse_retrieval_evidence(conn: Any, retrieval: dict[str, Any] | None, draft_as_of: date) -> DraftEvidence:
-    """drafts.retrieval JSONB(nodes._retrieval_record 형식)를 RetrievedChunk·KGPath로 복원한다."""
+    """drafts.retrieval JSONB를 RetrievedChunk·KGPath로 복원하고 drafts.as_of 이하만 남긴다."""
     if not retrieval:
         return DraftEvidence()
 
     raw_chunks = [item for item in (retrieval.get("chunks") or []) if isinstance(item, dict)]
-    text_by_id = _fetch_chunk_texts(conn, raw_chunks)
-    chunks = tuple(
+    text_by_id = _fetch_chunk_texts(conn, raw_chunks, draft_as_of)
+    parsed_chunks = [
         RetrievedChunk.model_validate(
             {
                 **item,
@@ -172,9 +176,12 @@ def _parse_retrieval_evidence(conn: Any, retrieval: dict[str, Any] | None, draft
             }
         )
         for item in raw_chunks
-    )
+    ]
+    chunks = tuple(chunk for chunk in parsed_chunks if chunk.doc_date <= draft_as_of)
+
     raw_paths = retrieval.get("kg_paths") or []
-    kg_paths = tuple(_parse_kg_path(item, draft_as_of) for item in raw_paths)
+    parsed_paths = [_parse_kg_path(item, draft_as_of) for item in raw_paths]
+    kg_paths = tuple(path for path in parsed_paths if all(edge.source_date <= draft_as_of for edge in path.edges))
     return DraftEvidence(chunks=chunks, kg_paths=kg_paths)
 
 

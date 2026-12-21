@@ -193,7 +193,7 @@ def test_format_chunk_card_and_kg_path_include_virtual_badge_and_escape_html():
                 source_doc="",
                 source_date=date(2026, 10, 28),
                 evidence="",
-                is_synthetic=False,
+                is_synthetic=True,
             ),
             KGEdge(
                 source="EXT:SUPPLIER",
@@ -202,6 +202,28 @@ def test_format_chunk_card_and_kg_path_include_virtual_badge_and_escape_html():
                 source_doc="",
                 source_date=date(2026, 10, 28),
                 evidence="",
+                is_synthetic=True,
+            ),
+        )
+    )
+    real_path = KGPath(
+        edges=(
+            KGEdge(
+                source="KR:000660",
+                relation="SUPPLIES_TO",
+                target="EXT:CUST_A",
+                source_doc="20261028800036",
+                source_date=date(2026, 10, 28),
+                evidence="공시 근거",
+                is_synthetic=False,
+            ),
+            KGEdge(
+                source="EXT:CUST_A",
+                relation="AFFECTS",
+                target="KR:042700",
+                source_doc="20261028800036",
+                source_date=date(2026, 10, 28),
+                evidence="공시 근거",
                 is_synthetic=False,
             ),
         )
@@ -211,6 +233,7 @@ def test_format_chunk_card_and_kg_path_include_virtual_badge_and_escape_html():
     dart_html = format_chunk_card_html(dart_chunk)
     kg_html = format_kg_path_html(path)
     compact_kg_html = format_kg_path_html(compact_path)
+    real_kg_html = format_kg_path_html(real_path)
 
     assert "synthetic-badge" in syn_html
     assert "<script>" not in syn_html
@@ -219,7 +242,10 @@ def test_format_chunk_card_and_kg_path_include_virtual_badge_and_escape_html():
     assert "KR:000660 ─[SUPPLIES_TO]→ EXT:CUST_A ─[AFFECTS]→ KR:042700" in kg_html
     assert "synthetic-badge" in kg_html
     assert "EXT:SUPPLIER ─[SUPPLIES_TO]→ KR:000660 / EXT:SUPPLIER ─[AFFECTS]→ KR:042700" in compact_kg_html
+    assert "synthetic-badge" in compact_kg_html
+    assert ">가상<" in compact_kg_html
     assert "1-hop 근거" not in compact_kg_html
+    assert "synthetic-badge" not in real_kg_html
 
 
 def test_api_client_uses_live_timeout_and_access_code_header(monkeypatch):

@@ -103,7 +103,7 @@ def format_chunk_card_html(chunk: RetrievedChunk) -> str:
     doc_id = html.escape(chunk.doc_id)
     doc_date = html.escape(chunk.doc_date.isoformat())
     body = html.escape(chunk.text) if chunk.text else '<span style="color:#6b7280;">(본문 미기재)</span>'
-    syn_badge = _synthetic_badge_html() if chunk.is_synthetic else ""
+    syn_badge = _synthetic_badge_html() if (chunk.is_synthetic or is_synthetic_source(chunk.doc_id)) else ""
     return (
         '<div class="evidence-chunk-card" '
         'style="border:1px solid #e5e7eb;border-radius:8px;padding:10px 12px;margin-bottom:8px;">'
@@ -121,7 +121,13 @@ def format_chunk_card_html(chunk: RetrievedChunk) -> str:
 def format_kg_path_html(path: KGPath) -> str:
     """KGPath 2-hop 경로 1건을 HTML 카드 문자열로 정리한다."""
     edge_a, edge_b = path.edges
-    syn_badge = _synthetic_badge_html() if (edge_a.is_synthetic or edge_b.is_synthetic) else ""
+    has_synthetic = (
+        edge_a.is_synthetic
+        or edge_b.is_synthetic
+        or is_synthetic_source(edge_a.source_doc)
+        or is_synthetic_source(edge_b.source_doc)
+    )
+    syn_badge = _synthetic_badge_html() if has_synthetic else ""
     if edge_a.target == edge_b.source:
         chain = (
             f"{html.escape(edge_a.source)} ─[{html.escape(edge_a.relation)}]→ "

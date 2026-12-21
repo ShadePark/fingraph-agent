@@ -171,7 +171,19 @@ class FakeConn:
 
         if "SELECT chunk_id, text FROM chunks" in sql:
             ids = params[0]
-            matched = [(cid, self.chunk_texts[cid]) for cid in ids if cid in self.chunk_texts]
+            as_of = params[1] if len(params) > 1 else None
+            matched = []
+            for cid in ids:
+                entry = self.chunk_texts.get(cid)
+                if entry is None:
+                    continue
+                if isinstance(entry, tuple):
+                    text, doc_date = entry
+                    if as_of is not None and doc_date > as_of:
+                        continue
+                    matched.append((cid, text))
+                else:
+                    matched.append((cid, entry))
             return _FakeResult(many=matched)
 
         if "SELECT model_id, prompt_version FROM drafts" in sql:
@@ -326,7 +338,9 @@ def test_pipeline_live_runs_langgraph_and_reads_evidence_from_drafts_retrieval(m
     assert len(ev["kg_paths"]) == 1
     assert ev["kg_paths"][0]["edges"][0]["source"] == "KR:000660"
     assert ev["kg_paths"][0]["edges"][0]["relation"] == "SUPPLIES_TO"
+    assert ev["kg_paths"][0]["edges"][0]["is_synthetic"] is True
     assert ev["kg_paths"][0]["edges"][1]["target"] == "KR:042700"
+    assert ev["kg_paths"][0]["edges"][1]["is_synthetic"] is True
 
 
 def test_pipeline_evidence_survives_restart_by_reading_db_retrieval_directly(monkeypatch):
@@ -490,3 +504,93 @@ def test_pipeline_live_maps_llm_error_without_leaking_details(monkeypatch):
 
     assert resp.status_code == 503
     assert "/secret/path" not in resp.text
+
+
+def test_pipeline_evidence_filters_out_chunks_and_kg_paths_after_draft_as_of(monkeypatch):
+    late_chunk = SAMPLE_CHUNK.model_copy(
+        update={"chunk_id": 102, "doc_id": "SYN_future.md", "doc_date": date(2026, 10, 29)}
+    )
+    valid_path = SAMPLE_KG_PATH.model_dump(mode="json")
+    late_path = KGPath(
+        edges=(
+            SAMPLE_KG_PATH.edges[0],
+            SAMPLE_KG_PATH.edges[1].model_copy(update={"source_date": date(2026, 10, 29)}),
+        )
+    ).model_dump(mode="json")
+    retrieval = {
+        "query": "실적 동인",
+        "filings": ["20261028800036"],
+        "chunks": [
+            SAMPLE_CHUNK.model_dump(mode="json", exclude={"text"}),
+            late_chunk.model_dump(mode="json", exclude={"text"}),
+        ],
+        "kg_paths": [valid_path, late_path],
+    }
+    conn = FakeConn(
+        draft_rows=[_sample_db_row(retrieval=retrieval)],
+        chunk_texts={
+            101: (SAMPLE_CHUNK.text, date(2026, 10, 20)),
+            102: ("미래 메모 본문", date(2026, 10, 29)),
+        },
+    )
+    service = PipelineDraftService(
+        db_params={},
+        config=load_app_config(),
+        analysts=load_analysts(),
+        connect_fn=lambda: conn,
+        llm_factory=lambda cfg: FakeLLM(),
+    )
+    client = _make_client_with_service(monkeypatch, service)
+    try:
+        ev_resp = client.get(f"/drafts/{SAMPLE_DRAFT_ID}/evidence")
+    finally:
+        client.__exit__(None, None, None)
+
+    assert ev_resp.status_code == 200
+    ev = ev_resp.json()
+    assert [c["chunk_id"] for c in ev["chunks"]] == [101]
+    assert len(ev["kg_paths"]) == 1
+    assert ev["kg_paths"][0]["edges"][1]["source_date"] == "2026-10-20"
+    chunk_sqls = [(sql, params) for sql, params in conn.executed if "FROM chunks" in sql]
+    assert chunk_sqls
+    assert "doc_date <= %s" in chunk_sqls[0][0]
+    assert chunk_sqls[0][1][1] == date(2026, 10, 28)
+
+
+def test_pipeline_evidence_marks_6tuple_kg_path_synthetic_and_preserves_explicit_flags(monkeypatch):
+    non_syn_dict = KGPath(
+        edges=(
+            SAMPLE_KG_PATH.edges[0].model_copy(update={"is_synthetic": False, "source_doc": "20261028800036"}),
+            SAMPLE_KG_PATH.edges[1].model_copy(update={"is_synthetic": False, "source_doc": "20261028800036"}),
+        )
+    ).model_dump(mode="json")
+    retrieval = {
+        "query": "밸류체인",
+        "filings": [],
+        "chunks": [],
+        "kg_paths": [
+            ["KR:000660", "SUPPLIES_TO", "EXT:GPU_CUSTOMER", "EXT:GPU_CUSTOMER", "AFFECTS", "KR:042700"],
+            non_syn_dict,
+        ],
+    }
+    conn = FakeConn(draft_rows=[_sample_db_row(retrieval=retrieval)])
+    service = PipelineDraftService(
+        db_params={},
+        config=load_app_config(),
+        analysts=load_analysts(),
+        connect_fn=lambda: conn,
+        llm_factory=lambda cfg: FakeLLM(),
+    )
+    client = _make_client_with_service(monkeypatch, service)
+    try:
+        ev_resp = client.get(f"/drafts/{SAMPLE_DRAFT_ID}/evidence")
+    finally:
+        client.__exit__(None, None, None)
+
+    assert ev_resp.status_code == 200
+    paths = ev_resp.json()["kg_paths"]
+    assert len(paths) == 2
+    assert paths[0]["edges"][0]["is_synthetic"] is True
+    assert paths[0]["edges"][1]["is_synthetic"] is True
+    assert paths[1]["edges"][0]["is_synthetic"] is False
+    assert paths[1]["edges"][1]["is_synthetic"] is False

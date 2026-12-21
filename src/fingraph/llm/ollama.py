@@ -59,6 +59,9 @@ class OllamaClient:
                 tokens = (data["prompt_eval_count"], data["eval_count"])
             except KeyError as e:
                 raise LLMError(f"Ollama {self.model_id}: 응답에 {e} 필드 없음") from e
+            if tokens[0] + max_tokens > self._num_ctx:  # Ollama는 넘치는 입력 앞부분(시스템 규칙)을 조용히 자른다
+                log.warning("Ollama %s 입력 %d토큰 + 출력 %d > num_ctx %d: 앞부분이 잘렸을 수 있음",
+                            self.model_id, tokens[0], max_tokens, self._num_ctx)  # fmt: skip
             if data.get("done_reason") == "length":
                 raise LLMError(f"Ollama {self.model_id}: num_predict {max_tokens}에서 잘림")
             if json_schema is None:

@@ -108,6 +108,7 @@ class FeedbackRequest(_Frozen):
 class RetrievedChunk(_Frozen):
     """chunks 테이블 한 행 (SPEC 4.5). doc_date <= as_of인 것만 돌려줘야 한다."""
 
+    chunk_id: int  # 한 문서(doc_id)가 여러 청크로 나뉘므로 평가 기록용으로 구분한다
     doc_id: str  # rcept_no 또는 메모 파일명. Verifier 출처 ID와 같은 값
     source_type: Literal["dart", "concall", "memo"]
     doc_name: str | None
@@ -130,18 +131,33 @@ class KGEdge(_Frozen):
 
 
 class KGPath(_Frozen):
-    """기준 기업에서 시작하는 2-hop 경로: (c)-[r1]-(x)-[r2]-(y)."""
+    """기준 기업에서 시작하는 2-hop 경로: (c)-[r1]-(x)-[r2]-(y).
+
+    각 관계는 저장된 방향(source→target) 그대로 담는다. 관계 방향과 무관하게
+    edges[0]은 c와 x를, edges[1]은 x와 y를 잇고, y는 c가 아니다.
+    """
 
     edges: tuple[KGEdge, KGEdge]
 
 
 class ChunkRetriever(Protocol):
     def __call__(self, query: str, corp_codes: list[str], as_of: date, k: int) -> list[RetrievedChunk]:
-        """pgvector exact search. SQL에 doc_date <= as_of 조건, corp_codes 중 하나이거나 corp_code가 없는 청크."""
+        """pgvector exact search (근사 인덱스 금지). query는 구현 쪽이 적재와 같은 bge-m3로 임베딩한다.
+
+        WHERE doc_date <= %(as_of)s AND (corp_code = ANY(%(corp_codes)s) OR corp_code IS NULL)
+        ORDER BY embedding <=> %(q)s::vector, doc_date DESC, chunk_id
+        LIMIT %(k)s
+        - as_of 조건은 corp 조건과 AND로 묶는다(괄호 없이 OR을 쓰면 미래 메모가 샌다)
+        - 거리는 코사인(<=>), 가까운 순. k는 최대 개수(적게 돌려줘도 된다). corp_codes는 CHAR(8)
+        """
         ...
 
 
 class KGRetriever(Protocol):
     def __call__(self, canonical_id: str, as_of: date, limit: int) -> list[KGPath]:
-        """SPEC 5장 2-hop 조회. Cypher에 source_date <= date($as_of) 조건."""
+        """SPEC 5장 2-hop 조회. canonical_id는 상장사 "KR:<종목코드 6자리>", 그 외 "EXT:<이름>".
+
+        Cypher에 r1.source_date <= date($as_of) AND r2.source_date <= date($as_of), y <> c 조건.
+        같은 (x, y) 경로는 한 번만, ORDER BY r1.source_date DESC, r2.source_date DESC, LIMIT $limit(경로 수 상한).
+        """
         ...

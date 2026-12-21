@@ -66,5 +66,5 @@ def test_retriever_signatures_are_fixed():
 
 def test_retrieved_chunk_requires_doc_date_for_as_of_filter():
     with pytest.raises(ValueError):
-        RetrievedChunk.model_validate({"doc_id": "x", "source_type": "memo", "doc_name": None, "corp_code": None,
-                                       "text": "t", "is_synthetic": True})  # fmt: skip
+        RetrievedChunk.model_validate({"chunk_id": 1, "doc_id": "x", "source_type": "memo", "doc_name": None,
+                                       "corp_code": None, "text": "t", "is_synthetic": True})  # fmt: skip

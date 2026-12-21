@@ -54,7 +54,11 @@ class BedrockClient:
         stop = resp.get("stopReason")
         if stop == "max_tokens":
             raise LLMError(f"Bedrock {self.model_id}: maxTokens {max_tokens}에서 잘림")
-        content = resp["output"]["message"]["content"]
+        try:
+            content = resp["output"]["message"]["content"]
+            tokens = (resp["usage"]["inputTokens"], resp["usage"]["outputTokens"])
+        except (KeyError, TypeError) as e:
+            raise LLMError(f"Bedrock {self.model_id}: 응답 형식이 다름 ({type(e).__name__} {e})") from e
         parsed: dict[str, Any] | None = None
         if json_schema is not None:
             uses = [c["toolUse"]["input"] for c in content if "toolUse" in c]
@@ -64,5 +68,4 @@ class BedrockClient:
             text = json.dumps(parsed, ensure_ascii=False)
         else:
             text = "".join(c.get("text", "") for c in content)
-        usage = resp["usage"]
-        return LLMResult(text, parsed, self.model_id, latency_ms, usage["inputTokens"], usage["outputTokens"])
+        return LLMResult(text, parsed, self.model_id, latency_ms, *tokens)

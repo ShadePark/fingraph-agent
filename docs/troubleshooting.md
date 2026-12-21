@@ -31,3 +31,9 @@
 - 원인: 적재 시 1,200자에 표 문맥을 추가했지만 파이프라인은 600자만 전달했다. 재적재는 기존 행을 삭제하고 새 ID를 발급했다.
 - 해결: 단위와 제목을 포함해 600자 안에 표 행을 배치한다. 동일한 문서는 ID를 유지하며 임베딩을 갱신하고, 과거 초안이 참조하는 본문 변경은 차단한다 (이 기록과 같은 커밋).
 - 결과: 두 공시 금액, 반복 적재 ID, 기존 초안의 근거 보존을 검증했다. 단위 220건과 격리된 fingraph_test 통합 21건 통과.
+
+### 2026-12-21 Aura 접속이 ServiceUnavailable / SSLCertVerificationError로 실패 (Phase 3)
+- 문제: neo4j+s:// 접속이 `ServiceUnavailable: Unable to retrieve routing information`, bolt+s:// 직접 접속은 `[SSLCertVerificationError] Connection Failed`. DNS 조회와 7687 포트 TCP 연결은 정상이었다.
+- 원인: 이 개발 PC의 Windows 인증서 저장소에 Aura 서버 인증서 발급자(SSL Corporation)의 루트가 없어 TLS 검증이 실패했다. certifi CA 묶음으로는 같은 인증서가 검증됐다.
+- 해결: `src/fingraph/db/graph.py` open_driver가 neo4j+s://를 neo4j:// + encrypted + TrustCustomCAs(certifi)로 바꿔 연결한다(검증은 끄지 않음). 해결 커밋 e48fb2d.
+- 결과: Neo4j 5.27-aura 접속, 승인 트리플 6건 적재(노드 9·관계 6, 재적재 후 동일), 실제 2-hop 조회 경로 수가 고정 정답과 20/20 일치.

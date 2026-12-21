@@ -93,3 +93,15 @@ def test_resolve_coverage_names_missing_stock_codes():
 
     with pytest.raises(ValueError, match="999999"):
         resolve_coverage(["000660", "999999"], mapping)
+
+
+def test_multi_file_annual_report_reads_main_document(tmp_path):
+    # 사업보고서 ZIP: 본문 {rcept_no}.xml + 첨부 _00760·_00761 (20260317000635 실측 구조)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("20260317000635_00760.xml", "감사보고서".encode())
+        z.writestr("20260317000635.xml", "사업보고서 본문".encode())
+        z.writestr("20260317000635_00761.xml", "연결감사보고서".encode())
+    client = FakeClient(tmp_path, buf.getvalue())
+
+    assert client.document_html("20260317000635") == "사업보고서 본문"

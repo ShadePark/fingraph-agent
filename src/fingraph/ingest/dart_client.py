@@ -139,9 +139,11 @@ class DartClient:
         try:
             with zipfile.ZipFile(io.BytesIO(self._cached(path, fetch))) as z:
                 names = z.namelist()
-                if len(names) != 1:
-                    raise DartResponseError(f"document {rcept_no}: ZIP 안 파일 {len(names)}개")
-                return z.read(names[0]).decode("utf-8")  # meta는 euc-kr이지만 실제 바이트는 UTF-8 (실측)
+                # 사업보고서는 본문 {rcept_no}.xml과 첨부(_00760·_00761 감사보고서)가 함께 온다(실측). 본문만 읽는다.
+                main = names[0] if len(names) == 1 else f"{rcept_no}.xml"
+                if main not in names:
+                    raise DartResponseError(f"document {rcept_no}: ZIP 안 본문 파일을 특정할 수 없음 {names}")
+                return z.read(main).decode("utf-8")  # meta는 euc-kr이지만 실제 바이트는 UTF-8 (실측)
         except zipfile.BadZipFile as e:
             raise DartResponseError(f"document {rcept_no}: 깨진 ZIP. 캐시 {path.name} 삭제 후 재시도") from e
         except UnicodeDecodeError as e:

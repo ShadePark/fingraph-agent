@@ -12,19 +12,31 @@ USE_MOCK_ENV = "USE_MOCK"
 
 
 class ServiceUnavailableError(RuntimeError):
-    """백엔드 데이터(DB·mock 파일·LLM 설정 등)를 사용할 수 없을 때 발생한다."""
+    """백엔드 데이터(DB·mock 파일·필수 설정 등)를 사용할 수 없을 때 발생한다 (HTTP 503)."""
+
+
+class UpstreamServiceError(RuntimeError):
+    """외부 업스트림(LLM·Ollama 임베딩·Neo4j Aura) 호출에 실패했을 때 발생한다 (HTTP 502)."""
 
 
 class QuotaExceededError(RuntimeError):
-    """일일 실시간 생성 호출 상한(demo.daily_cap)에 도달했을 때 발생한다."""
+    """일일 실시간 생성 호출 상한(demo.daily_cap)에 도달했을 때 발생한다 (HTTP 429)."""
 
 
 class LiveNotSupportedError(RuntimeError):
-    """mock 모드 등 실시간 생성 파이프라인을 지원하지 않을 때 발생한다."""
+    """mock 모드 등 실시간 생성 파이프라인을 지원하지 않을 때 발생한다 (HTTP 501)."""
 
 
-class DraftGenerationError(RuntimeError):
-    """요청 조건(as_of 이전 미공개 실적·미적재 종목 등)으로 초안을 생성할 수 없을 때 발생한다."""
+class DraftNotFoundError(RuntimeError):
+    """요청한 종목·분기·기준일(as_of)에 해당하는 공시·실적 데이터가 없을 때 발생한다 (HTTP 404)."""
+
+
+class DraftValidationError(RuntimeError):
+    """애널리스트·커버리지 등 요청 입력 조건이 유효하지 않을 때 발생한다 (HTTP 400)."""
+
+
+class DraftDataIntegrityError(RuntimeError):
+    """CFS/OFS 혼용·검색기 계약 위반 등 내부 데이터 정합성 오류가 발생했을 때 사용한다 (HTTP 500)."""
 
 
 @dataclass(frozen=True)

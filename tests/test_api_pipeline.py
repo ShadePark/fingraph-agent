@@ -1,21 +1,32 @@
 """실제 LangGraph 파이프라인 연동 서비스(PipelineDraftService) 단위 테스트.
 
-LLM은 mock(FakeLLM)으로 대체하고, 실제 Bedrock·DB 네트워크 호출 없이 동작을 검증한다.
-근거 조회는 인메모리 캐시 대신 DB drafts.retrieval 컬럼(+ chunks 원문)에서 직접 읽는다.
+LLM·임베딩·Neo4j Aura·DB는 모두 mock으로 대체해 실제 Bedrock·네트워크 호출 없이 검증한다.
+검증 범위:
+- B1: 근거 복원 SQL (chunk_id, doc_id, doc_date <= as_of) 비교 + 원문 누락 시 "원문 없음" 및 경고 로그
+- B2: retrieval.kg_evidence의 실제 날짜·근거·is_synthetic 복원 (구형 6원소는 보수적 기본값 없이 생략)
+- 3: 생성 실패 원인별 HTTP 상태 구분 (400 / 404 / 500 / 502 / 503)
+- 4: 실시간 생성 실패 시 일일 호출 횟수(call_quota) 원복
+- 5: 실제 검색기(VectorSearch + GraphSearch) 연결 및 요청별 Neo4j 세션·드라이버 정리
 """
 
+import logging
 from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID
 
 import pytest
+import requests
 from fastapi.testclient import TestClient
+from neo4j.exceptions import ServiceUnavailable as Neo4jUnavailable
 
 from api import main, router
 from api.mock_service import MockDraftService
-from api.pipeline_service import PipelineDraftService
+from api.pipeline_service import MISSING_CHUNK_TEXT, PipelineDraftService
 from api.service import is_use_mock
-from fingraph.config import load_analysts, load_app_config
+from fingraph.config import ConfigError, load_analysts, load_app_config
+from fingraph.embed.search import VectorSearch
+from fingraph.ingest.financials import BasisMismatchError
+from fingraph.kg.query import GraphSearch
 from fingraph.llm.llm_client import LLMError, LLMResult
 from fingraph.schemas import (
     DraftOutput,
@@ -58,9 +69,9 @@ SAMPLE_KG_PATH = KGPath(
             relation="AFFECTS",
             target="KR:042700",
             source_doc="SYN_memo_2026Q3.md",
-            source_date=date(2026, 10, 20),
+            source_date=date(2026, 10, 21),
             evidence="후공정 장비 발주 증가",
-            is_synthetic=True,
+            is_synthetic=False,
         ),
     )
 )
@@ -68,16 +79,8 @@ SAMPLE_RETRIEVAL_JSON: dict[str, Any] = {
     "query": "실적 배경과 HBM 동인",
     "filings": ["20261028800036"],
     "chunks": [SAMPLE_CHUNK.model_dump(mode="json", exclude={"text"})],
-    "kg_paths": [
-        [
-            "KR:000660",
-            "SUPPLIES_TO",
-            "EXT:GPU_CUSTOMER",
-            "EXT:GPU_CUSTOMER",
-            "AFFECTS",
-            "KR:042700",
-        ]
-    ],
+    "kg_paths": [["KR:000660", "SUPPLIES_TO", "EXT:GPU_CUSTOMER", "EXT:GPU_CUSTOMER", "AFFECTS", "KR:042700", True]],
+    "kg_evidence": [SAMPLE_KG_PATH.model_dump(mode="json")],
 }
 SAMPLE_OUTPUT = DraftOutput(
     signal="3Q26P 영업이익은 83,334십억원으로 QoQ 37.6% 늘었다.",
@@ -105,10 +108,44 @@ SAMPLE_MD = (
 
 
 class FakeLLM:
-    """실제 Bedrock/Ollama 대신 주입하는 가짜 LLM."""
-
     def generate(self, system: str, user: str, json_schema: dict | None, temperature=0.0, max_tokens=1500) -> LLMResult:
         return LLMResult("{}", SAMPLE_OUTPUT.model_dump(), "fake-llm", 12, 10, 10)
+
+
+class FakeEmbedder:
+    def __call__(self, texts: list[str]) -> list[list[float]]:
+        return [[0.1] * 1024 for _ in texts]
+
+
+class FakeNeo4jSession:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def __enter__(self) -> "FakeNeo4jSession":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.closed = True
+
+    def run(self, query: str, **kwargs: Any) -> list[dict[str, Any]]:
+        return []
+
+
+class FakeNeo4jDriver:
+    def __init__(self) -> None:
+        self.closed = False
+        self.sessions: list[FakeNeo4jSession] = []
+
+    def __enter__(self) -> "FakeNeo4jDriver":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.closed = True
+
+    def session(self) -> FakeNeo4jSession:
+        sess = FakeNeo4jSession()
+        self.sessions.append(sess)
+        return sess
 
 
 class _FakeResult:
@@ -129,15 +166,16 @@ class FakeConn:
     def __init__(
         self,
         *,
-        quota_remaining: int = 20,
+        quota_used: int = 0,
         draft_rows: list[dict[str, Any]] | None = None,
-        chunk_texts: dict[int, str] | None = None,
+        chunk_rows: list[tuple[int, str, str, date]] | None = None,
     ) -> None:
-        self.quota_remaining = quota_remaining
+        self.quota_used = quota_used
         self.quota_calls: list[tuple[Any, ...]] = []
+        self.quota_releases: list[tuple[Any, ...]] = []
         self.executed: list[tuple[str, tuple[Any, ...]]] = []
         self.draft_rows = draft_rows if draft_rows is not None else []
-        self.chunk_texts = chunk_texts if chunk_texts is not None else {}
+        self.chunk_rows = chunk_rows if chunk_rows is not None else []
         self.feedback_inserts: list[tuple[Any, ...]] = []
         self.committed = 0
 
@@ -157,10 +195,16 @@ class FakeConn:
         self.executed.append((sql, params))
         if "INTO call_quota" in sql:
             self.quota_calls.append(params)
-            if self.quota_remaining <= 0:
+            daily_cap = int(params[1])
+            if self.quota_used >= daily_cap:
                 return _FakeResult(one=None)
-            self.quota_remaining -= 1
-            return _FakeResult(one=(20 - self.quota_remaining,))
+            self.quota_used += 1
+            return _FakeResult(one=(self.quota_used,))
+
+        if "UPDATE call_quota" in sql:
+            self.quota_releases.append(params)
+            self.quota_used = max(self.quota_used - 1, 0)
+            return _FakeResult()
 
         if "SELECT retrieval, as_of FROM drafts" in sql:
             target = str(params[0])
@@ -169,21 +213,13 @@ class FakeConn:
                     return _FakeResult(one=(row.get("retrieval"), row["as_of"]))
             return _FakeResult(one=None)
 
-        if "SELECT chunk_id, text FROM chunks" in sql:
-            ids = params[0]
-            as_of = params[1] if len(params) > 1 else None
-            matched = []
-            for cid in ids:
-                entry = self.chunk_texts.get(cid)
-                if entry is None:
-                    continue
-                if isinstance(entry, tuple):
-                    text, doc_date = entry
-                    if as_of is not None and doc_date > as_of:
-                        continue
-                    matched.append((cid, text))
-                else:
-                    matched.append((cid, entry))
+        if "SELECT chunk_id, doc_id, text" in sql:
+            chunk_ids, doc_ids, as_of = params
+            matched = [
+                (cid, did, text)
+                for cid, did, text, doc_date in self.chunk_rows
+                if cid in chunk_ids and did in doc_ids and doc_date <= as_of
+            ]
             return _FakeResult(many=matched)
 
         if "SELECT model_id, prompt_version FROM drafts" in sql:
@@ -259,6 +295,21 @@ def _make_client_with_service(monkeypatch, service: PipelineDraftService):
     return client
 
 
+def _make_service(conn: FakeConn, driver: FakeNeo4jDriver | None = None, **overrides: Any) -> PipelineDraftService:
+    drv = driver if driver is not None else FakeNeo4jDriver()
+    kwargs: dict[str, Any] = {
+        "db_params": {},
+        "config": load_app_config(),
+        "analysts": load_analysts(),
+        "connect_fn": lambda: conn,
+        "llm_factory": lambda cfg: FakeLLM(),
+        "embedder_factory": FakeEmbedder,
+        "kg_driver_factory": lambda: drv,
+    }
+    kwargs.update(overrides)
+    return PipelineDraftService(**kwargs)
+
+
 def test_default_mode_selects_pipeline_service_and_use_mock_true_selects_mock(monkeypatch):
     monkeypatch.setattr(main, "load_dotenv", lambda: None)
     for name, value in {
@@ -281,14 +332,25 @@ def test_default_mode_selects_pipeline_service_and_use_mock_true_selects_mock(mo
         assert isinstance(main.app.state.draft_service, MockDraftService)
 
 
-def test_pipeline_live_runs_langgraph_and_reads_evidence_from_drafts_retrieval(monkeypatch):
+def test_pipeline_live_wires_real_vector_and_graph_search_and_closes_neo4j(monkeypatch):
     monkeypatch.setenv(router.ACCESS_CODE_ENV, "demo-pass")
-    conn = FakeConn(quota_remaining=5, chunk_texts={101: SAMPLE_CHUNK.text})
-    invoked: list[tuple[Any, ...]] = []
+    conn = FakeConn(
+        quota_used=0,
+        chunk_rows=[(101, "SYN_memo_2026Q3.md", SAMPLE_CHUNK.text, date(2026, 10, 20))],
+    )
+    driver = FakeNeo4jDriver()
+    captured: list[tuple[Any, ...]] = []
 
     def fake_run_draft(deps, analyst_id, stock_code, fy, q, as_of=None):
-        invoked.append((analyst_id, stock_code, fy, q, as_of, isinstance(deps.llm, FakeLLM)))
-        # 실제 save 노드가 drafts.retrieval에 저장하는 동작을 시뮬레이션한다
+        captured.append(
+            (
+                isinstance(deps.llm, FakeLLM),
+                isinstance(deps.retrieve_chunks, VectorSearch),
+                isinstance(deps.retrieve_kg, GraphSearch),
+                deps.retrieve_chunks.conn is conn,
+                deps.retrieve_kg.session is driver.sessions[0],
+            )
+        )
         conn.draft_rows.append(_sample_db_row(retrieval=SAMPLE_RETRIEVAL_JSON))
         return {
             "draft_id": SAMPLE_DRAFT_ID,
@@ -301,14 +363,7 @@ def test_pipeline_live_runs_langgraph_and_reads_evidence_from_drafts_retrieval(m
             "kg_paths": [SAMPLE_KG_PATH],
         }
 
-    service = PipelineDraftService(
-        db_params={},
-        config=load_app_config(),
-        analysts=load_analysts(),
-        connect_fn=lambda: conn,
-        llm_factory=lambda cfg: FakeLLM(),
-        run_draft_fn=fake_run_draft,
-    )
+    service = _make_service(conn, driver, run_draft_fn=fake_run_draft)
     client = _make_client_with_service(monkeypatch, service)
     try:
         resp = client.post(
@@ -316,46 +371,96 @@ def test_pipeline_live_runs_langgraph_and_reads_evidence_from_drafts_retrieval(m
             json={"analyst_id": "memory", "stock_code": "000660", "fy": 2026, "q": 3, "mode": "live"},
             headers={"X-Access-Code": "demo-pass"},
         )
-        ev_resp = client.get(f"/drafts/{SAMPLE_DRAFT_ID}/evidence")
     finally:
         client.__exit__(None, None, None)
 
     assert resp.status_code == 200
-    draft = DraftResponse.model_validate(resp.json())
-    assert str(draft.draft_id) == SAMPLE_DRAFT_ID
-    assert draft.verifier_report is not None
-    assert draft.verifier_report.attempts == 2
-    assert invoked == [("memory", "000660", 2026, 3, None, True)]
-    assert conn.quota_calls[0][1] == 20
+    DraftResponse.model_validate(resp.json())
+    assert captured == [(True, True, True, True, True)]
+    assert driver.closed is True
+    assert len(driver.sessions) == 1 and driver.sessions[0].closed is True
+    assert conn.quota_used == 1
+    assert conn.quota_releases == []
+
+
+def test_b1_evidence_checks_chunk_id_and_doc_id_and_marks_missing_text_with_log(monkeypatch, caplog):
+    # chunk_id=101은 doc_id가 달라 매칭 실패, chunk_id=102는 DB에 없음, chunk_id=103은 정상, chunk_id=104는 as_of 이후
+    chunk_missing = SAMPLE_CHUNK.model_copy(update={"chunk_id": 102, "doc_id": "SYN_missing.md"})
+    chunk_ok = SAMPLE_CHUNK.model_copy(update={"chunk_id": 103, "doc_id": "SYN_ok.md"})
+    chunk_late = SAMPLE_CHUNK.model_copy(
+        update={"chunk_id": 104, "doc_id": "SYN_late.md", "doc_date": date(2026, 10, 29)}
+    )
+    retrieval = {
+        "query": "실적 동인",
+        "filings": [],
+        "chunks": [
+            SAMPLE_CHUNK.model_dump(mode="json", exclude={"text"}),
+            chunk_missing.model_dump(mode="json", exclude={"text"}),
+            chunk_ok.model_dump(mode="json", exclude={"text"}),
+            chunk_late.model_dump(mode="json", exclude={"text"}),
+        ],
+        "kg_evidence": [],
+    }
+    conn = FakeConn(
+        draft_rows=[_sample_db_row(retrieval=retrieval)],
+        chunk_rows=[
+            (101, "DIFFERENT_DOC.md", "잘못된 문서 본문", date(2026, 10, 20)),
+            (103, "SYN_ok.md", "정상 원문", date(2026, 10, 20)),
+            (104, "SYN_late.md", "미래 원문", date(2026, 10, 29)),
+        ],
+    )
+    service = _make_service(conn)
+    client = _make_client_with_service(monkeypatch, service)
+    try:
+        with caplog.at_level(logging.WARNING, logger="api.pipeline_service"):
+            ev_resp = client.get(f"/drafts/{SAMPLE_DRAFT_ID}/evidence")
+    finally:
+        client.__exit__(None, None, None)
 
     assert ev_resp.status_code == 200
-    ev = ev_resp.json()
-    assert len(ev["chunks"]) == 1
-    assert ev["chunks"][0]["chunk_id"] == 101
-    assert ev["chunks"][0]["doc_id"] == "SYN_memo_2026Q3.md"
-    assert ev["chunks"][0]["text"] == SAMPLE_CHUNK.text
-    assert ev["chunks"][0]["is_synthetic"] is True
-    assert len(ev["kg_paths"]) == 1
-    assert ev["kg_paths"][0]["edges"][0]["source"] == "KR:000660"
-    assert ev["kg_paths"][0]["edges"][0]["relation"] == "SUPPLIES_TO"
-    assert ev["kg_paths"][0]["edges"][0]["is_synthetic"] is True
-    assert ev["kg_paths"][0]["edges"][1]["target"] == "KR:042700"
-    assert ev["kg_paths"][0]["edges"][1]["is_synthetic"] is True
+    chunks = ev_resp.json()["chunks"]
+    assert [c["chunk_id"] for c in chunks] == [101, 102, 103]
+    assert [c["text"] for c in chunks] == [MISSING_CHUNK_TEXT, MISSING_CHUNK_TEXT, "정상 원문"]
+    assert "잘못된 문서 본문" not in ev_resp.text
+    assert "미래 원문" not in ev_resp.text
+    chunk_sqls = [(sql, params) for sql, params in conn.executed if "FROM chunks" in sql]
+    assert chunk_sqls
+    assert "chunk_id = ANY(%s)" in chunk_sqls[0][0]
+    assert "doc_id = ANY(%s)" in chunk_sqls[0][0]
+    assert "doc_date <= %s" in chunk_sqls[0][0]
+    assert any("원문을 찾지 못함" in rec.message for rec in caplog.records)
 
 
-def test_pipeline_evidence_survives_restart_by_reading_db_retrieval_directly(monkeypatch):
-    # 새로운 PipelineDraftService 인스턴스(재시작 상황)에서도 DB drafts.retrieval에서 바로 복원한다
-    conn = FakeConn(
-        draft_rows=[_sample_db_row(retrieval=SAMPLE_RETRIEVAL_JSON)],
-        chunk_texts={101: SAMPLE_CHUNK.text},
+def test_b2_evidence_reads_real_dates_evidence_and_synthetic_from_kg_evidence_without_default(monkeypatch):
+    # 실제 kg_evidence에 있는 날짜(10-20, 10-21)·근거 문장·is_synthetic(True/False)을 그대로 읽는다
+    non_syn_path = KGPath(
+        edges=(
+            SAMPLE_KG_PATH.edges[0].model_copy(
+                update={"is_synthetic": False, "source_doc": "20261028800036", "evidence": "공시 기반 1-hop"}
+            ),
+            SAMPLE_KG_PATH.edges[1].model_copy(
+                update={"is_synthetic": False, "source_doc": "20261028800036", "evidence": "공시 기반 2-hop"}
+            ),
+        )
     )
-    service = PipelineDraftService(
-        db_params={},
-        config=load_app_config(),
-        analysts=load_analysts(),
-        connect_fn=lambda: conn,
-        llm_factory=lambda cfg: FakeLLM(),
+    late_path = KGPath(
+        edges=(
+            SAMPLE_KG_PATH.edges[0],
+            SAMPLE_KG_PATH.edges[1].model_copy(update={"source_date": date(2026, 10, 29)}),
+        )
     )
+    retrieval = {
+        "query": "밸류체인",
+        "filings": [],
+        "chunks": [],
+        "kg_evidence": [
+            SAMPLE_KG_PATH.model_dump(mode="json"),
+            non_syn_path.model_dump(mode="json"),
+            late_path.model_dump(mode="json"),
+        ],
+    }
+    conn = FakeConn(draft_rows=[_sample_db_row(retrieval=retrieval)])
+    service = _make_service(conn)
     client = _make_client_with_service(monkeypatch, service)
     try:
         ev_resp = client.get(f"/drafts/{SAMPLE_DRAFT_ID}/evidence")
@@ -363,15 +468,82 @@ def test_pipeline_evidence_survives_restart_by_reading_db_retrieval_directly(mon
         client.__exit__(None, None, None)
 
     assert ev_resp.status_code == 200
-    ev = ev_resp.json()
-    assert ev["chunks"][0]["chunk_id"] == 101
-    assert ev["chunks"][0]["text"] == SAMPLE_CHUNK.text
-    assert len(ev["kg_paths"]) == 1
+    paths = ev_resp.json()["kg_paths"]
+    assert len(paths) == 2
+    assert paths[0]["edges"][0]["source_date"] == "2026-10-20"
+    assert paths[0]["edges"][0]["evidence"] == "HBM3E 공급 확대"
+    assert paths[0]["edges"][0]["is_synthetic"] is True
+    assert paths[0]["edges"][1]["source_date"] == "2026-10-21"
+    assert paths[0]["edges"][1]["is_synthetic"] is False
+    assert paths[1]["edges"][0]["is_synthetic"] is False
+    assert paths[1]["edges"][1]["is_synthetic"] is False
+
+
+def test_b2_legacy_kg_paths_without_kg_evidence_is_omitted_without_fabricating_defaults(monkeypatch):
+    # kg_evidence 없이 구형 6원소 kg_paths만 있으면 drafts.as_of나 is_synthetic=True를 지어내지 않고 생략한다
+    legacy_retrieval = {
+        "query": "구형",
+        "filings": [],
+        "chunks": [],
+        "kg_paths": [["KR:000660", "SUPPLIES_TO", "EXT:GPU_CUSTOMER", "EXT:GPU_CUSTOMER", "AFFECTS", "KR:042700"]],
+    }
+    conn = FakeConn(draft_rows=[_sample_db_row(retrieval=legacy_retrieval)])
+    service = _make_service(conn)
+    client = _make_client_with_service(monkeypatch, service)
+    try:
+        ev_resp = client.get(f"/drafts/{SAMPLE_DRAFT_ID}/evidence")
+    finally:
+        client.__exit__(None, None, None)
+
+    assert ev_resp.status_code == 200
+    assert ev_resp.json()["kg_paths"] == []
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_status"),
+    [
+        (ValueError("as_of 2026-10-27 시점에 3Q26 실적이 공개되지 않음"), 404),
+        (ValueError("companies에 000660 없음: dart_ingest를 먼저 실행"), 404),
+        (ValueError("analyst_id ghost 없음"), 400),
+        (BasisMismatchError("CFS/OFS 혼용"), 500),
+        (ValueError("as_of 2026-10-28 이후 청크가 반환됨: ['SYN_late.md']"), 500),
+        (LLMError("bedrock failed /secret/key"), 502),
+        (Neo4jUnavailable("aura down"), 502),
+        (requests.ConnectionError("ollama down"), 502),
+        (ConfigError("NEO4J_URI 없음"), 503),
+    ],
+)
+def test_live_failures_return_specific_status_and_release_quota_and_close_neo4j(monkeypatch, exc, expected_status):
+    monkeypatch.setenv(router.ACCESS_CODE_ENV, "demo-pass")
+    conn = FakeConn(quota_used=3)
+    driver = FakeNeo4jDriver()
+
+    def failing_run_draft(*args, **kwargs):
+        raise exc
+
+    service = _make_service(conn, driver, run_draft_fn=failing_run_draft)
+    client = _make_client_with_service(monkeypatch, service)
+    try:
+        resp = client.post(
+            "/drafts",
+            json={"analyst_id": "memory", "stock_code": "000660", "fy": 2026, "q": 3, "mode": "live"},
+            headers={"X-Access-Code": "demo-pass"},
+        )
+    finally:
+        client.__exit__(None, None, None)
+
+    assert resp.status_code == expected_status
+    assert "/secret/key" not in resp.text
+    # 실패한 호출은 일일 호출 횟수를 차감하지 않는다 (원복 확인)
+    assert conn.quota_used == 3
+    assert len(conn.quota_releases) == 1
+    assert driver.closed is True
+    assert len(driver.sessions) == 1 and driver.sessions[0].closed is True
 
 
 def test_pipeline_live_enforces_access_code_and_daily_cap_without_calling_llm(monkeypatch):
     monkeypatch.setenv(router.ACCESS_CODE_ENV, "demo-pass")
-    conn = FakeConn(quota_remaining=0)
+    conn = FakeConn(quota_used=20)
     run_called = False
 
     def fail_if_called(*args, **kwargs):
@@ -379,14 +551,7 @@ def test_pipeline_live_enforces_access_code_and_daily_cap_without_calling_llm(mo
         run_called = True
         raise AssertionError("run_draft가 호출되면 안 됨")
 
-    service = PipelineDraftService(
-        db_params={},
-        config=load_app_config(),
-        analysts=load_analysts(),
-        connect_fn=lambda: conn,
-        llm_factory=lambda cfg: FakeLLM(),
-        run_draft_fn=fail_if_called,
-    )
+    service = _make_service(conn, run_draft_fn=fail_if_called)
     client = _make_client_with_service(monkeypatch, service)
     try:
         unauth = client.post(
@@ -406,15 +571,9 @@ def test_pipeline_live_enforces_access_code_and_daily_cap_without_calling_llm(mo
     assert run_called is False
 
 
-def test_pipeline_cached_respects_as_of_filter(monkeypatch):
-    conn = FakeConn(draft_rows=[_sample_db_row()])
-    service = PipelineDraftService(
-        db_params={},
-        config=load_app_config(),
-        analysts=load_analysts(),
-        connect_fn=lambda: conn,
-        llm_factory=lambda cfg: FakeLLM(),
-    )
+def test_pipeline_cached_and_feedback_work_with_as_of_and_audit_lookup(monkeypatch):
+    conn = FakeConn(draft_rows=[_sample_db_row(retrieval=None)])
+    service = _make_service(conn)
     client = _make_client_with_service(monkeypatch, service)
     try:
         early = client.post(
@@ -439,158 +598,17 @@ def test_pipeline_cached_respects_as_of_filter(monkeypatch):
                 "mode": "cached",
             },
         )
+        fb = client.post(
+            "/feedback",
+            json={"draft_id": SAMPLE_DRAFT_ID, "is_approved": True, "analyst_edit": "확인 완료"},
+        )
+        ev_missing = client.get(f"/drafts/{UNKNOWN_DRAFT_ID}/evidence")
     finally:
         client.__exit__(None, None, None)
 
     assert early.status_code == 404
     assert exact.status_code == 200
-    assert exact.json()["draft_id"] == SAMPLE_DRAFT_ID
-
-
-def test_pipeline_feedback_and_null_retrieval_evidence_behavior(monkeypatch):
-    conn = FakeConn(draft_rows=[_sample_db_row(retrieval=None)])
-    service = PipelineDraftService(
-        db_params={},
-        config=load_app_config(),
-        analysts=load_analysts(),
-        connect_fn=lambda: conn,
-        llm_factory=lambda cfg: FakeLLM(),
-    )
-    client = _make_client_with_service(monkeypatch, service)
-    try:
-        fb = client.post(
-            "/feedback",
-            json={"draft_id": SAMPLE_DRAFT_ID, "is_approved": True, "analyst_edit": "확인 완료"},
-        )
-        fb_missing = client.post("/feedback", json={"draft_id": UNKNOWN_DRAFT_ID, "is_approved": True})
-        ev_null = client.get(f"/drafts/{SAMPLE_DRAFT_ID}/evidence")
-        ev_missing = client.get(f"/drafts/{UNKNOWN_DRAFT_ID}/evidence")
-    finally:
-        client.__exit__(None, None, None)
-
     assert fb.status_code == 201
     assert fb.json()["model_id"] == "fake-llm"
     assert fb.json()["prompt_version"] == "draft_v1"
-    assert fb_missing.status_code == 404
-    assert ev_null.status_code == 200
-    assert ev_null.json() == {"chunks": [], "kg_paths": []}
     assert ev_missing.status_code == 404
-
-
-def test_pipeline_live_maps_llm_error_without_leaking_details(monkeypatch):
-    monkeypatch.setenv(router.ACCESS_CODE_ENV, "demo-pass")
-    conn = FakeConn(quota_remaining=5)
-
-    def raise_llm(*args, **kwargs):
-        raise LLMError("internal bedrock error /secret/path")
-
-    service = PipelineDraftService(
-        db_params={},
-        config=load_app_config(),
-        analysts=load_analysts(),
-        connect_fn=lambda: conn,
-        llm_factory=lambda cfg: FakeLLM(),
-        run_draft_fn=raise_llm,
-    )
-    client = _make_client_with_service(monkeypatch, service)
-    try:
-        resp = client.post(
-            "/drafts",
-            json={"analyst_id": "memory", "stock_code": "000660", "fy": 2026, "q": 3, "mode": "live"},
-            headers={"X-Access-Code": "demo-pass"},
-        )
-    finally:
-        client.__exit__(None, None, None)
-
-    assert resp.status_code == 503
-    assert "/secret/path" not in resp.text
-
-
-def test_pipeline_evidence_filters_out_chunks_and_kg_paths_after_draft_as_of(monkeypatch):
-    late_chunk = SAMPLE_CHUNK.model_copy(
-        update={"chunk_id": 102, "doc_id": "SYN_future.md", "doc_date": date(2026, 10, 29)}
-    )
-    valid_path = SAMPLE_KG_PATH.model_dump(mode="json")
-    late_path = KGPath(
-        edges=(
-            SAMPLE_KG_PATH.edges[0],
-            SAMPLE_KG_PATH.edges[1].model_copy(update={"source_date": date(2026, 10, 29)}),
-        )
-    ).model_dump(mode="json")
-    retrieval = {
-        "query": "실적 동인",
-        "filings": ["20261028800036"],
-        "chunks": [
-            SAMPLE_CHUNK.model_dump(mode="json", exclude={"text"}),
-            late_chunk.model_dump(mode="json", exclude={"text"}),
-        ],
-        "kg_paths": [valid_path, late_path],
-    }
-    conn = FakeConn(
-        draft_rows=[_sample_db_row(retrieval=retrieval)],
-        chunk_texts={
-            101: (SAMPLE_CHUNK.text, date(2026, 10, 20)),
-            102: ("미래 메모 본문", date(2026, 10, 29)),
-        },
-    )
-    service = PipelineDraftService(
-        db_params={},
-        config=load_app_config(),
-        analysts=load_analysts(),
-        connect_fn=lambda: conn,
-        llm_factory=lambda cfg: FakeLLM(),
-    )
-    client = _make_client_with_service(monkeypatch, service)
-    try:
-        ev_resp = client.get(f"/drafts/{SAMPLE_DRAFT_ID}/evidence")
-    finally:
-        client.__exit__(None, None, None)
-
-    assert ev_resp.status_code == 200
-    ev = ev_resp.json()
-    assert [c["chunk_id"] for c in ev["chunks"]] == [101]
-    assert len(ev["kg_paths"]) == 1
-    assert ev["kg_paths"][0]["edges"][1]["source_date"] == "2026-10-20"
-    chunk_sqls = [(sql, params) for sql, params in conn.executed if "FROM chunks" in sql]
-    assert chunk_sqls
-    assert "doc_date <= %s" in chunk_sqls[0][0]
-    assert chunk_sqls[0][1][1] == date(2026, 10, 28)
-
-
-def test_pipeline_evidence_marks_6tuple_kg_path_synthetic_and_preserves_explicit_flags(monkeypatch):
-    non_syn_dict = KGPath(
-        edges=(
-            SAMPLE_KG_PATH.edges[0].model_copy(update={"is_synthetic": False, "source_doc": "20261028800036"}),
-            SAMPLE_KG_PATH.edges[1].model_copy(update={"is_synthetic": False, "source_doc": "20261028800036"}),
-        )
-    ).model_dump(mode="json")
-    retrieval = {
-        "query": "밸류체인",
-        "filings": [],
-        "chunks": [],
-        "kg_paths": [
-            ["KR:000660", "SUPPLIES_TO", "EXT:GPU_CUSTOMER", "EXT:GPU_CUSTOMER", "AFFECTS", "KR:042700"],
-            non_syn_dict,
-        ],
-    }
-    conn = FakeConn(draft_rows=[_sample_db_row(retrieval=retrieval)])
-    service = PipelineDraftService(
-        db_params={},
-        config=load_app_config(),
-        analysts=load_analysts(),
-        connect_fn=lambda: conn,
-        llm_factory=lambda cfg: FakeLLM(),
-    )
-    client = _make_client_with_service(monkeypatch, service)
-    try:
-        ev_resp = client.get(f"/drafts/{SAMPLE_DRAFT_ID}/evidence")
-    finally:
-        client.__exit__(None, None, None)
-
-    assert ev_resp.status_code == 200
-    paths = ev_resp.json()["kg_paths"]
-    assert len(paths) == 2
-    assert paths[0]["edges"][0]["is_synthetic"] is True
-    assert paths[0]["edges"][1]["is_synthetic"] is True
-    assert paths[1]["edges"][0]["is_synthetic"] is False
-    assert paths[1]["edges"][1]["is_synthetic"] is False

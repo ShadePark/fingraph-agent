@@ -14,11 +14,14 @@ from fastapi import APIRouter, Header, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict
 
 from api.service import (
-    DraftGenerationError,
+    DraftDataIntegrityError,
+    DraftNotFoundError,
     DraftService,
+    DraftValidationError,
     LiveNotSupportedError,
     QuotaExceededError,
     ServiceUnavailableError,
+    UpstreamServiceError,
 )
 from fingraph.config import AnalystProfile, AppConfig
 from fingraph.schemas import DraftRequest, DraftResponse, FeedbackRequest, KGPath, RetrievedChunk
@@ -152,8 +155,14 @@ def create_or_get_draft(
             raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e)) from e
         except LiveNotSupportedError as e:
             raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(e)) from e
-        except DraftGenerationError as e:
+        except DraftValidationError as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+        except DraftNotFoundError as e:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+        except DraftDataIntegrityError as e:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)) from e
+        except UpstreamServiceError as e:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e)) from e
         except ServiceUnavailableError as e:
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)) from e
 

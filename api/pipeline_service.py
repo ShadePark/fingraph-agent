@@ -1,9 +1,9 @@
-"""실제 PostgreSQL + LangGraph 파이프라인 연동 서비스.
+"""실제 PostgreSQL + pgvector + Neo4j Aura + LangGraph 파이프라인 연동 서비스.
 
-- 시작 시점에는 DB 접속이나 LLM 클라이언트 초기화를 하지 않고, 실제 요청 시점에 지연 연결한다.
+- 시작 시점에는 DB·Aura·LLM 접속을 하지 않고, 실제 요청 시점에 지연 연결한다.
 - 모든 SQL은 파라미터 바인딩만 사용하며, 조회 쿼리는 as_of 이하 조건을 강제한다.
-- call_quota 테이블로 일일 호출 상한(demo.daily_cap)을 원자적으로 검사한다.
-- 근거 조회(get_evidence)는 인메모리 캐시 없이 DB의 drafts.retrieval 컬럼(및 chunks 원문)에서 직접 읽는다.
+- call_quota로 일일 호출 상한(demo.daily_cap)을 원자적으로 선점하고, 생성 실패 시 횟수를 원복한다.
+- 근거 조회(get_evidence)는 DB drafts.retrieval(chunks 메타·kg_evidence)과 chunks((chunk_id, doc_id))에서 복원한다.
 """
 
 import logging
@@ -14,19 +14,29 @@ from typing import Any
 from uuid import UUID
 
 import psycopg
+import requests
+from neo4j.exceptions import DriverError, Neo4jError
 from psycopg.rows import dict_row
 from pydantic import ValidationError
 
 from api.service import (
+    DraftDataIntegrityError,
     DraftEvidence,
-    DraftGenerationError,
+    DraftNotFoundError,
+    DraftValidationError,
     FeedbackRecord,
     QuotaExceededError,
     ServiceUnavailableError,
+    UpstreamServiceError,
 )
 from fingraph.agent.graph import run_draft
 from fingraph.agent.nodes import Deps
 from fingraph.config import AnalystProfile, AppConfig, ConfigError
+from fingraph.db.graph import open_driver
+from fingraph.embed.ollama_embed import OllamaEmbedder
+from fingraph.embed.search import VectorSearch
+from fingraph.ingest.financials import BasisMismatchError
+from fingraph.kg.query import GraphSearch
 from fingraph.llm.factory import make_client
 from fingraph.llm.llm_client import LLMClient, LLMError
 from fingraph.schemas import (
@@ -34,7 +44,6 @@ from fingraph.schemas import (
     DraftOutput,
     DraftResponse,
     FeedbackRequest,
-    KGEdge,
     KGPath,
     KGRetriever,
     RetrievedChunk,
@@ -44,8 +53,7 @@ from fingraph.schemas import (
 log = logging.getLogger(__name__)
 
 DB_CONNECT_TIMEOUT_S = 5
-_KG_TUPLE_LEN = 6
-_KG_TUPLE_WITH_FLAG_LEN = 7
+MISSING_CHUNK_TEXT = "원문 없음"
 
 _SELECT_DRAFT_BASE = """
 SELECT d.draft_id, d.analyst_id, c.stock_code, d.fiscal_year, d.quarter,
@@ -70,7 +78,13 @@ _FIND_DRAFT_AS_OF_SQL = (
 )
 
 _SELECT_DRAFT_RETRIEVAL_SQL = "SELECT retrieval, as_of FROM drafts WHERE draft_id = %s"
-_SELECT_CHUNK_TEXTS_SQL = "SELECT chunk_id, text FROM chunks WHERE chunk_id = ANY(%s) AND doc_date <= %s"
+_SELECT_CHUNK_TEXTS_SQL = """
+SELECT chunk_id, doc_id, text
+FROM chunks
+WHERE chunk_id = ANY(%s)
+  AND doc_id = ANY(%s)
+  AND doc_date <= %s
+"""
 
 _RESERVE_QUOTA_SQL = """
 INSERT INTO call_quota (day, count)
@@ -81,13 +95,10 @@ ON CONFLICT (day) DO UPDATE
 RETURNING count
 """
 
-_SELECT_CHUNKS_SQL = """
-SELECT chunk_id, doc_id, source_type, doc_name, doc_date, corp_code, text, is_synthetic
-FROM chunks
-WHERE doc_date <= %s
-  AND (corp_code = ANY(%s) OR corp_code IS NULL)
-ORDER BY doc_date DESC, chunk_id
-LIMIT %s
+_RELEASE_QUOTA_SQL = """
+UPDATE call_quota
+SET count = GREATEST(count - 1, 0)
+WHERE day = %s
 """
 
 _SELECT_DRAFT_AUDIT_SQL = "SELECT model_id, prompt_version FROM drafts WHERE draft_id = %s"
@@ -118,91 +129,78 @@ def _row_to_draft_response(row: dict[str, Any]) -> DraftResponse:
     )
 
 
-def _fetch_chunk_texts(conn: Any, raw_chunks: list[dict[str, Any]], draft_as_of: date) -> dict[int, str]:
-    missing_ids = [
-        item["chunk_id"] for item in raw_chunks if isinstance(item.get("chunk_id"), int) and not item.get("text")
+def _fetch_chunk_texts(conn: Any, raw_chunks: list[dict[str, Any]], draft_as_of: date) -> dict[tuple[int, str], str]:
+    """chunks 테이블에서 (chunk_id, doc_id)와 doc_date <= as_of를 함께 비교해 원문을 조회한다."""
+    pairs = [
+        (item["chunk_id"], item["doc_id"])
+        for item in raw_chunks
+        if isinstance(item.get("chunk_id"), int) and isinstance(item.get("doc_id"), str) and not item.get("text")
     ]
-    if not missing_ids:
+    if not pairs:
         return {}
-    rows = conn.execute(_SELECT_CHUNK_TEXTS_SQL, (missing_ids, draft_as_of)).fetchall()
-    return {int(row[0]): str(row[1]) for row in rows}
-
-
-def _parse_kg_path(item: Any, draft_as_of: date) -> KGPath:
-    if isinstance(item, dict):
-        return KGPath.model_validate(item)
-    if isinstance(item, (list, tuple)) and len(item) in (_KG_TUPLE_LEN, _KG_TUPLE_WITH_FLAG_LEN):
-        s1, r1, t1, s2, r2, t2 = item[:_KG_TUPLE_LEN]
-        # 6원소 저장 형식(nodes._retrieval_record)에는 is_synthetic이 생략되어 있어
-        # 가상 메모 기반 경로가 실제 자료처럼 보이지 않도록 보수적으로 is_synthetic=True로 복원한다(SPEC 10장).
-        is_synthetic = bool(item[6]) if len(item) == _KG_TUPLE_WITH_FLAG_LEN else True
-        return KGPath(
-            edges=(
-                KGEdge(
-                    source=s1,
-                    relation=r1,
-                    target=t1,
-                    source_doc="",
-                    source_date=draft_as_of,
-                    evidence="",
-                    is_synthetic=is_synthetic,
-                ),
-                KGEdge(
-                    source=s2,
-                    relation=r2,
-                    target=t2,
-                    source_doc="",
-                    source_date=draft_as_of,
-                    evidence="",
-                    is_synthetic=is_synthetic,
-                ),
-            )
-        )
-    raise ValueError("지원하지 않는 kg_paths 형식")
+    chunk_ids = list(dict.fromkeys(cid for cid, _ in pairs))
+    doc_ids = list(dict.fromkeys(did for _, did in pairs))
+    rows = conn.execute(_SELECT_CHUNK_TEXTS_SQL, (chunk_ids, doc_ids, draft_as_of)).fetchall()
+    return {(int(row[0]), str(row[1])): str(row[2]) for row in rows}
 
 
 def _parse_retrieval_evidence(conn: Any, retrieval: dict[str, Any] | None, draft_as_of: date) -> DraftEvidence:
-    """drafts.retrieval JSONB를 RetrievedChunk·KGPath로 복원하고 drafts.as_of 이하만 남긴다."""
+    """drafts.retrieval JSONB(chunks 메타 + kg_evidence)를 RetrievedChunk·KGPath로 복원한다."""
     if not retrieval:
         return DraftEvidence()
 
     raw_chunks = [item for item in (retrieval.get("chunks") or []) if isinstance(item, dict)]
-    text_by_id = _fetch_chunk_texts(conn, raw_chunks, draft_as_of)
-    parsed_chunks = [
-        RetrievedChunk.model_validate(
-            {
-                **item,
-                "text": item.get("text") or text_by_id.get(item.get("chunk_id"), ""),
-            }
-        )
-        for item in raw_chunks
+    prelim_chunks = [
+        RetrievedChunk.model_validate({**item, "text": item.get("text") or MISSING_CHUNK_TEXT}) for item in raw_chunks
     ]
-    chunks = tuple(chunk for chunk in parsed_chunks if chunk.doc_date <= draft_as_of)
+    in_window = [
+        (item, chunk) for item, chunk in zip(raw_chunks, prelim_chunks, strict=True) if chunk.doc_date <= draft_as_of
+    ]
+    text_by_key = _fetch_chunk_texts(conn, [item for item, _ in in_window], draft_as_of)
 
-    raw_paths = retrieval.get("kg_paths") or []
-    parsed_paths = [_parse_kg_path(item, draft_as_of) for item in raw_paths]
-    kg_paths = tuple(path for path in parsed_paths if all(edge.source_date <= draft_as_of for edge in path.edges))
+    restored_chunks: list[RetrievedChunk] = []
+    for item, chunk in in_window:
+        text = item.get("text")
+        if not text:
+            text = text_by_key.get((chunk.chunk_id, chunk.doc_id))
+        if not text:
+            log.warning(
+                "근거 청크 원문을 찾지 못함: chunk_id=%s doc_id=%s",
+                chunk.chunk_id,
+                chunk.doc_id,
+            )
+            text = MISSING_CHUNK_TEXT
+        restored_chunks.append(chunk.model_copy(update={"text": text}))
+    chunks = tuple(restored_chunks)
+
+    raw_kg_evidence = retrieval.get("kg_evidence")
+    if raw_kg_evidence:
+        parsed_paths = [KGPath.model_validate(item) for item in raw_kg_evidence]
+        kg_paths = tuple(path for path in parsed_paths if all(edge.source_date <= draft_as_of for edge in path.edges))
+    else:
+        if retrieval.get("kg_paths"):
+            log.info("drafts.retrieval에 kg_evidence가 없어 구형 kg_paths 근거 표시를 생략함")
+        kg_paths = ()
+
     return DraftEvidence(chunks=chunks, kg_paths=kg_paths)
 
 
-def _make_db_chunk_retriever(conn: psycopg.Connection) -> ChunkRetriever:
-    """Phase 3 벡터 검색기 연결 전 기본 청크 조회기 (doc_date <= as_of 강제)."""
+def _classify_pipeline_value_error(err: ValueError) -> RuntimeError:
+    """run_draft의 ValueError를 원인별 도메인 예외(400/404/500)로 구분한다."""
+    msg = str(err)
+    not_found_markers = ("companies에", "실적 공시가 없어", "실적이 공개되지 않음", "당기 행이 없어")
+    if any(marker in msg for marker in not_found_markers):
+        return DraftNotFoundError("요청한 종목·분기·기준일에 해당하는 실적 데이터가 없습니다.")
 
-    def retrieve_chunks(query: str, corp_codes: list[str], as_of: date, k: int) -> list[RetrievedChunk]:
-        with conn.cursor(row_factory=dict_row) as cur:
-            rows = cur.execute(_SELECT_CHUNKS_SQL, (as_of, corp_codes, k)).fetchall()
-        return [RetrievedChunk.model_validate(r) for r in rows]
+    bad_request_markers = ("analyst_id", "커버 종목이 아님")
+    if any(marker in msg for marker in bad_request_markers):
+        return DraftValidationError("유효하지 않은 애널리스트 또는 종목 요청입니다.")
 
-    return retrieve_chunks
-
-
-def _empty_kg_retriever(canonical_id: str, as_of: date, limit: int) -> list[KGPath]:
-    """Phase 3 KG 검색기 연결 전 기본 빈 조회기."""
-    return []
+    return DraftDataIntegrityError("초안 생성 중 내부 데이터 정합성 오류가 발생했습니다.")
 
 
 class PipelineDraftService:
-    """PostgreSQL + LangGraph(run_draft) 기반 실제 초안 서비스."""
+    """PostgreSQL + pgvector + Neo4j Aura + LangGraph(run_draft) 기반 실제 초안 서비스."""
 
     def __init__(
         self,
@@ -213,8 +211,10 @@ class PipelineDraftService:
         connect_fn: Callable[[], Any] | None = None,
         llm_factory: Callable[[AppConfig], LLMClient] | None = None,
         run_draft_fn: Callable[..., dict[str, Any]] = run_draft,
-        chunk_retriever_factory: Callable[[Any], ChunkRetriever] | None = None,
-        kg_retriever: KGRetriever = _empty_kg_retriever,
+        embedder_factory: Callable[[], Any] = OllamaEmbedder,
+        chunk_retriever_factory: Callable[[Any, Any], ChunkRetriever] | None = None,
+        kg_driver_factory: Callable[[], Any] = open_driver,
+        kg_retriever_factory: Callable[[Any], KGRetriever] | None = None,
     ) -> None:
         self._db_params = dict(db_params)
         self._config = config
@@ -222,16 +222,17 @@ class PipelineDraftService:
         self._connect_fn = connect_fn
         self._llm_factory = llm_factory or make_client
         self._run_draft = run_draft_fn
-        self._chunk_retriever_factory = chunk_retriever_factory or _make_db_chunk_retriever
-        self._kg_retriever = kg_retriever
+        self._embedder_factory = embedder_factory
+        self._chunk_retriever_factory = chunk_retriever_factory or (lambda conn, embed: VectorSearch(conn, embed))
+        self._kg_driver_factory = kg_driver_factory
+        self._kg_retriever_factory = kg_retriever_factory or GraphSearch
 
     def _connect(self) -> Any:
         if self._connect_fn is not None:
             return self._connect_fn()
         return psycopg.connect(**self._db_params, connect_timeout=DB_CONNECT_TIMEOUT_S)
 
-    def _reserve_quota(self, daily_cap: int, today: date | None = None) -> int:
-        day = today or datetime.now(UTC).date()
+    def _reserve_quota(self, daily_cap: int, day: date) -> int:
         try:
             with self._connect() as conn:
                 row = conn.execute(_RESERVE_QUOTA_SQL, (day, daily_cap)).fetchone()
@@ -242,6 +243,14 @@ class PipelineDraftService:
         if row is None:
             raise QuotaExceededError("오늘 실시간 생성 호출 상한에 도달했습니다.")
         return int(row[0])
+
+    def _release_quota(self, day: date) -> None:
+        try:
+            with self._connect() as conn:
+                conn.execute(_RELEASE_QUOTA_SQL, (day,))
+                conn.commit()
+        except psycopg.Error as e:
+            log.warning("실패한 실시간 호출 한도 원복 실패: %s", type(e).__name__)
 
     def list_drafts(self, as_of: date | None = None) -> tuple[DraftResponse, ...]:
         try:
@@ -292,37 +301,60 @@ class PipelineDraftService:
         as_of: date | None,
         daily_cap: int,
     ) -> DraftResponse:
-        # 1. LLM 클라이언트를 먼저 준비해 설정 오류 시 쿼터를 소모하지 않도록 한다.
+        # 1. LLM·임베딩 설정을 먼저 검증해 설정 누락 시 쿼터를 소모하지 않는다.
         try:
             llm = self._llm_factory(self._config)
+            embedder = self._embedder_factory()
         except ConfigError as e:
-            log.warning("LLM 설정 오류: %s", type(e).__name__)
-            raise ServiceUnavailableError("LLM 실행 설정이 완료되지 않았습니다.") from e
+            log.warning("실시간 생성 필수 설정 누락: %s", type(e).__name__)
+            raise ServiceUnavailableError("LLM 또는 임베딩 실행 설정이 완료되지 않았습니다.") from e
+        except ValueError as e:
+            log.warning("임베딩 설정 정합성 오류: %s", type(e).__name__)
+            raise DraftDataIntegrityError("임베딩 설정 정합성 오류가 발생했습니다.") from e
 
-        # 2. call_quota를 별도 커밋으로 선점해 LLM 추론 중 행 잠금이 유지되지 않도록 한다.
-        self._reserve_quota(daily_cap)
+        # 2. call_quota를 별도 커밋으로 선점하고, 이후 파이프라인이 실패하면 횟수를 원복한다.
+        quota_day = datetime.now(UTC).date()
+        self._reserve_quota(daily_cap, quota_day)
 
         started = time.perf_counter()
         try:
-            with self._connect() as conn:
+            with (
+                self._connect() as conn,
+                self._kg_driver_factory() as kg_driver,
+                kg_driver.session() as kg_session,
+            ):
                 deps = Deps(
                     conn=conn,
                     llm=llm,
                     analysts=self._analysts,
-                    retrieve_chunks=self._chunk_retriever_factory(conn),
-                    retrieve_kg=self._kg_retriever,
+                    retrieve_chunks=self._chunk_retriever_factory(conn, embedder),
+                    retrieve_kg=self._kg_retriever_factory(kg_session),
                 )
                 state = self._run_draft(deps, analyst_id, stock_code, fy, q, as_of=as_of)
                 conn.commit()
+        except ConfigError as e:
+            self._release_quota(quota_day)
+            log.warning("실시간 생성 외부 연결 설정 오류: %s", type(e).__name__)
+            raise ServiceUnavailableError("Neo4j Aura 또는 외부 연결 설정이 완료되지 않았습니다.") from e
         except psycopg.Error as e:
+            self._release_quota(quota_day)
             log.warning("실시간 초안 생성 중 DB 오류: %s", type(e).__name__)
             raise ServiceUnavailableError("데이터베이스 처리 중 오류가 발생했습니다.") from e
-        except LLMError as e:
-            log.warning("실시간 초안 생성 중 LLM 오류: %s", type(e).__name__)
-            raise ServiceUnavailableError("LLM 초안 생성에 실패했습니다.") from e
+        except (LLMError, Neo4jError, DriverError, requests.RequestException) as e:
+            self._release_quota(quota_day)
+            log.warning("실시간 초안 생성 중 업스트림 오류: %s", type(e).__name__)
+            raise UpstreamServiceError("외부 모델 또는 검색 서비스 호출에 실패했습니다.") from e
+        except BasisMismatchError as e:
+            self._release_quota(quota_day)
+            log.warning("연결·별도 재무 기준 혼용 감지: %s", type(e).__name__)
+            raise DraftDataIntegrityError("재무 기준 정합성 오류가 발생했습니다.") from e
         except ValueError as e:
-            log.warning("실시간 초안 생성 조건 오류: %s", type(e).__name__)
-            raise DraftGenerationError("요청한 종목·분기·기준일 조건으로 초안을 생성할 수 없습니다.") from e
+            self._release_quota(quota_day)
+            log.warning("실시간 초안 생성 실패(%s): %s", type(e).__name__, e)
+            raise _classify_pipeline_value_error(e) from e
+        except Exception:
+            self._release_quota(quota_day)
+            raise
 
         draft_id = UUID(str(state["draft_id"]))
         elapsed_ms = round((time.perf_counter() - started) * 1000)

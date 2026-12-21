@@ -29,6 +29,7 @@ def test_repo_configs_load_with_five_stocks_split_between_two_analysts():
     analysts = load_analysts()
 
     assert app.embed.dim == 1024
+    assert app.demo.daily_cap == 20
     assert set(analysts) == {"memory", "equipment"}
     assert sum(len(p.coverage) for p in analysts.values()) == 5
 
@@ -66,3 +67,11 @@ def test_require_env_names_missing_key_without_value(monkeypatch):
 
     with pytest.raises(ConfigError, match="FINGRAPH_TEST_KEY"):
         require_env("FINGRAPH_TEST_KEY")
+
+
+def test_rejects_non_positive_daily_cap(tmp_path):
+    text = (Path("configs") / "app.yaml").read_text(encoding="utf-8").replace("daily_cap: 20", "daily_cap: 0")
+    (tmp_path / "app.yaml").write_text(text, encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="daily_cap"):
+        load_app_config(tmp_path)

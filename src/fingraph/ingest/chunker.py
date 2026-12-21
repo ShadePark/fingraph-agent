@@ -15,8 +15,8 @@ from fingraph.embed.ollama_embed import OllamaEmbedder
 from fingraph.ingest.dart_client import DartClient
 from fingraph.ingest.memos import Memo, load_memo
 
-# 표의 문맥(제목·단위·열 이름)을 별도로 덧붙일 수 있는 본문 목표 길이.
-TARGET_CHARS = 1200
+# agent.nodes.MAX_CHUNK_CHARS와 일치해야 한다 (test_prelim_profit_survives_prompt_limit).
+TARGET_CHARS = 600
 
 
 class NewChunk(BaseModel):
@@ -82,6 +82,7 @@ class _Body(HTMLParser):
 
 
 def _split(rows: list[tuple[str, str]]) -> list[str]:
+    """주입 상한을 제목·단위·열 머리글과 함께 적용한다. 표의 숫자 행은 통째로 옮긴다."""
     result, lines, headers = [], [], []
     title = unit = ""
     for tag, text in rows:
@@ -96,7 +97,13 @@ def _split(rows: list[tuple[str, str]]) -> list[str]:
         for line in [text] if len(text) <= TARGET_CHARS else wrap(text, TARGET_CHARS, break_on_hyphens=False):
             if lines and (tag == "title" or sum(len(s) + 1 for s in lines) + len(line) > TARGET_CHARS):
                 result.append("\n".join(lines))
-                lines = [s for s in (title, unit, *headers) if s and s != line] if tag in {"tr", "header"} else []
+                lines = []
+                if tag in {"tr", "header"}:
+                    remaining = TARGET_CHARS - len(line)
+                    for part in (unit, title, *headers):
+                        if part and part != line and len(part) + 1 <= remaining:
+                            lines.append(part)
+                            remaining -= len(part) + 1
             lines.append(line)
     if lines:
         result.append("\n".join(lines))
@@ -144,12 +151,36 @@ def memo_chunks(memo: Memo, corp_code: str) -> list[NewChunk]:
 def replace_chunks(conn: psycopg.Connection, chunks: list[NewChunk], embed: OllamaEmbedder) -> int:
     if not chunks or any((c.doc_id, c.source_type) != (chunks[0].doc_id, chunks[0].source_type) for c in chunks):
         raise ValueError("교체할 문서 한 건이 필요합니다")
+    first = chunks[0]
+    if any(c.doc_date != first.doc_date for c in chunks):
+        raise ValueError("한 문서에 접수일이 여러 개입니다")
     vectors = embed([c.text for c in chunks])
     rows = [dict(c.model_dump(), vector=json.dumps(v, allow_nan=False)) for c, v in zip(chunks, vectors, strict=True)]
     with conn.transaction(), conn.cursor() as cur:
-        cur.execute(
-            "DELETE FROM chunks WHERE source_type = %s AND doc_id = %s", (chunks[0].source_type, chunks[0].doc_id)
-        )
+        key = (first.source_type, first.doc_id, first.doc_date)
+        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (first.doc_id,))
+        existing = cur.execute(
+            """SELECT chunk_id, doc_name, corp_code, text, is_synthetic
+               FROM chunks WHERE source_type = %s AND doc_id = %s AND doc_date = %s
+               ORDER BY chunk_id FOR UPDATE""",
+            key,
+        ).fetchall()
+        if existing:
+            if [r[1:] for r in existing] == [(c.doc_name, c.corp_code, c.text, c.is_synthetic) for c in chunks]:
+                cur.executemany(
+                    "UPDATE chunks SET embedding = %s::vector WHERE chunk_id = %s",
+                    [(new["vector"], old[0]) for new, old in zip(rows, existing, strict=True)],
+                )
+                return len(rows)
+            referenced = cur.execute(
+                """SELECT 1 FROM drafts d
+                   CROSS JOIN LATERAL jsonb_array_elements(d.retrieval->'chunks') AS item
+                   WHERE item->>'chunk_id' = ANY(%s) LIMIT 1""",
+                ([str(r[0]) for r in existing],),
+            ).fetchone()
+            if referenced:
+                raise ValueError(f"{first.doc_id}: 초안에서 참조한 청크는 교체할 수 없습니다")
+            cur.execute("DELETE FROM chunks WHERE source_type = %s AND doc_id = %s AND doc_date = %s", key)
         cur.executemany(
             """
             INSERT INTO chunks (doc_id,source_type,doc_name,doc_date,corp_code,text,is_synthetic,embedding)

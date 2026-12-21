@@ -44,3 +44,15 @@ def test_chunk_memo_preserves_synthetic_flag():
 def test_reject_undated_document():
     with pytest.raises(ValueError):
         dart_chunks("20261008800004", "잠정실적", None, "00126380", "매출액")
+
+
+@pytest.mark.parametrize("receipt,amount", [("20261028800036", "83,333,818"), ("20260128800709", "19,169,573")])
+def test_prelim_profit_survives_prompt_limit(receipt, amount):
+    # 두 잠정 공시의 영업이익 당해실적, 접수번호는 매개변수에 명시
+    from fingraph.agent.nodes import MAX_CHUNK_CHARS
+
+    html = (FIX / "prelim" / f"{receipt}.html").read_text(encoding="utf-8")
+    chunks = dart_chunks(receipt, "잠정실적", date.fromisoformat(receipt[:8]), "00164779", html)
+    injected = [" ".join(c.text.split())[:MAX_CHUNK_CHARS] for c in chunks]
+    assert any(all(s in t for s in ("단위", "영업이익", amount)) for t in injected)
+    assert all(len(c.text) <= MAX_CHUNK_CHARS for c in chunks)

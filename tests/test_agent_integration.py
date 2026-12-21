@@ -1,0 +1,136 @@
+"""FinGraph 파이프라인 (SPEC 6.2): 재생성 최대 2회, Verifier 리포트, drafts 저장, as_of 차단.
+
+LLM과 검색 함수는 가짜로 바꾸고, 실적 행은 corp 00164779 실제 공시(3Q25 F 20251114001805,
+2Q26 F 20260814003509, 3Q26P 20261028800036)로 넣는다. fingraph_test DB에서만 돈다.
+"""
+
+import json
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from fingraph.agent.graph import run_draft
+from fingraph.agent.nodes import Deps
+from fingraph.config import load_analysts
+from fingraph.db.repo import upsert_company, upsert_disclosure, upsert_financial
+from fingraph.ingest.financials import parse_report
+from fingraph.ingest.prelim_parser import parse_prelim
+from fingraph.llm.llm_client import LLMResult
+from fingraph.schemas import QuarterRow, RetrievedChunk
+
+pytestmark = pytest.mark.integration
+
+FIX = Path(__file__).parent / "fixtures"
+CORP, STOCK = "00164779", "000660"
+MEMO = RetrievedChunk(
+    doc_id="SYN_memo_test.md", source_type="memo", doc_name="테스트 메모", doc_date=date(2026, 10, 20),
+    corp_code=CORP, text="HBM 수요가 실적을 이끌었다.", is_synthetic=True,
+)  # fmt: skip
+GOOD = {
+    "signal": "3Q26P 영업이익은 83,334십억원으로 QoQ 37.6% 늘었고 영업이익률은 79.7%다.",
+    "key": "HBM 수요가 실적을 이끌었다.",
+    "key_source_ids": ["SYN_memo_test.md"],
+    "step": "고객사 HBM 수요 흐름을 점검한다.",
+    "context": [{"text": "HBM 수요 흐름이 이어졌다.", "source_ids": ["SYN_memo_test.md"]}],
+}
+BANNED = {**GOOD, "step": "목표주가를 점검한다."}
+
+
+class FakeLLM:
+    def __init__(self, outputs: list[dict]) -> None:
+        self.outputs, self.users = outputs, []
+
+    def generate(self, system, user, json_schema, temperature=0.0, max_tokens=1500) -> LLMResult:
+        self.users.append(user)
+        payload = self.outputs[min(len(self.users), len(self.outputs)) - 1]
+        return LLMResult(json.dumps(payload, ensure_ascii=False), payload, "fake-model", 1, 10, 10)
+
+
+def f_row(name: str, quarter: int, filed: date) -> QuarterRow:
+    rep = parse_report(json.loads((FIX / "fnltt" / f"{name}.json").read_text(encoding="utf-8")), "CFS")
+    m = rep.three_month
+    return QuarterRow(fiscal_year=rep.fiscal_year, quarter=quarter, status="F", basis="CFS", available_at=filed,
+                      revenue=m.revenue, op_income=m.op_income, net_income_ctl=m.net_income_ctl,
+                      rcept_no=rep.rcept_no)  # fmt: skip
+
+
+@pytest.fixture
+def db(db_conn):
+    db_conn.execute("TRUNCATE companies, disclosures, financials, drafts CASCADE")
+    p = parse_prelim((FIX / "prelim" / "20261028800036.html").read_text(encoding="utf-8"))
+    rows = [
+        f_row("00164779_2025_11014_CFS", 3, date(2025, 11, 14)),
+        f_row("00164779_2026_11012_CFS", 2, date(2026, 8, 14)),
+        QuarterRow(
+            fiscal_year=2026,
+            quarter=3,
+            status="P",
+            basis="CFS",
+            available_at=date(2026, 10, 28),
+            revenue=p.revenue,
+            op_income=p.op_income,
+            net_income_ctl=p.net_income_ctl,
+            rcept_no="20261028800036",
+        ),  # fmt: skip
+    ]
+    upsert_company(db_conn, CORP, STOCK, f"corp {CORP}")
+    for r in rows:
+        upsert_disclosure(
+            db_conn, r.rcept_no, CORP, "test", r.available_at, "prelim" if r.status == "P" else "quarterly"
+        )
+        upsert_financial(db_conn, CORP, r)
+    return db_conn
+
+
+def deps(conn, llm, chunks=(MEMO,)) -> Deps:
+    return Deps(
+        conn=conn, llm=llm, analysts=load_analysts(),
+        retrieve_chunks=lambda query, corp_codes, as_of, k: list(chunks),
+        retrieve_kg=lambda canonical_id, as_of, limit: [],
+    )  # fmt: skip
+
+
+def test_passes_first_time_and_saves_draft_with_default_as_of(db):
+    state = run_draft(deps(db, FakeLLM([GOOD])), "memory", STOCK, 2026, 3)
+
+    assert state["as_of"] == date(2026, 10, 28)  # 잠정실적 공시일 (SPEC 4.6)
+    assert state["report"].model_dump() == {"detected": 0, "corrected": 0, "attempts": 1, "final_status": "pass",
+                                            "errors": []}  # fmt: skip
+    saved = db.execute("SELECT output_md, verifier_report, attempts FROM drafts WHERE draft_id = %s",
+                       (state["draft_id"],)).fetchone()  # fmt: skip
+    assert "# corp 00164779 (000660) 3Q26P 실적 코멘트 초안" in saved[0]
+    assert "| 영업이익 | 11,383 | 60,543 | 83,334 | 37.6% | 632.1% |" in saved[0]
+    assert saved[1]["final_status"] == "pass" and saved[2] == 1
+
+
+def test_regenerates_with_error_list_and_counts_correction(db):
+    llm = FakeLLM([BANNED, GOOD])
+
+    state = run_draft(deps(db, llm), "memory", STOCK, 2026, 3)
+
+    assert (state["report"].detected, state["report"].corrected, state["report"].attempts) == (1, 1, 2)
+    assert state["report"].final_status == "pass"
+    assert "[이전 시도 오류]" in llm.users[1] and "목표주가" in llm.users[1]
+
+
+def test_stops_after_two_regenerations_with_warning(db):
+    llm = FakeLLM([BANNED])
+
+    state = run_draft(deps(db, llm), "memory", STOCK, 2026, 3)
+
+    assert len(llm.users) == 3
+    assert (state["report"].attempts, state["report"].final_status, state["report"].detected) == (3, "warning", 3)
+    assert "> Verifier 경고: 재생성 2회 후에도 남은 오류 1건" in state["output_md"]
+
+
+def test_stops_when_retriever_returns_chunk_after_as_of(db):
+    late = MEMO.model_copy(update={"doc_id": "SYN_late.md", "doc_date": date(2026, 11, 20)})
+
+    with pytest.raises(ValueError, match="이후 청크"):
+        run_draft(deps(db, FakeLLM([GOOD]), chunks=(MEMO, late)), "memory", STOCK, 2026, 3)
+
+
+def test_stops_when_quarter_not_yet_published_at_as_of(db):
+    with pytest.raises(ValueError, match="공개되지 않음"):
+        run_draft(deps(db, FakeLLM([GOOD])), "memory", STOCK, 2026, 3, as_of=date(2026, 10, 27))

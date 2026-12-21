@@ -1,0 +1,172 @@
+"""FinGraph 파이프라인 노드 (SPEC 6.2). LLM은 signal·key·step·context만 쓰고, 실적표는 render가 SQL 값으로 그린다."""
+
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from string import Template
+
+import psycopg
+from psycopg.types.json import Jsonb
+from pydantic import ValidationError
+
+from fingraph.agent.state import DraftState
+from fingraph.config import AnalystProfile
+from fingraph.db.repo import default_as_of, get_company, get_quarterly, insert_draft
+from fingraph.llm.llm_client import LLMClient, LLMError
+from fingraph.render.report import SourceDoc, render_report, render_table
+from fingraph.schemas import ChunkRetriever, DraftOutput, KGPath, KGRetriever, RetrievedChunk
+from fingraph.verify.rules import VerifyContext, build_report, verify
+
+PROMPT_DIR = Path(__file__).parent / "prompts"
+MAX_REGENERATIONS = 2  # SPEC 6.2: 최대 2회 재생성, 넘으면 경고를 붙여 종료
+MAX_TOKENS = 1500
+_KR_ID = re.compile(r"^KR:(\d{6})$")
+
+
+@dataclass(frozen=True)
+class Deps:
+    conn: psycopg.Connection
+    llm: LLMClient
+    analysts: dict[str, AnalystProfile]
+    retrieve_chunks: ChunkRetriever
+    retrieve_kg: KGRetriever
+    prompt_version: str = "draft_v1"
+
+
+def load_prompt(version: str) -> tuple[Template, Template]:
+    text = (PROMPT_DIR / f"{version}.md").read_text(encoding="utf-8")
+    _, system, user = re.split(r"^# (?:system|user)\s*$", text, flags=re.M)
+    return Template(system.strip()), Template(user.strip())
+
+
+def quarter_label(state: DraftState) -> str:
+    cur = next(r for r in state["rows"] if (r.fiscal_year, r.quarter) == (state["fy"], state["q"]))
+    return f"{state['q']}Q{state['fy'] % 100:02d}" + ("P" if cur.status == "P" else "")
+
+
+def load_profile(state: DraftState, deps: Deps) -> DraftState:
+    profile = deps.analysts.get(state["analyst_id"])
+    if profile is None:
+        raise ValueError(f"analyst_id {state['analyst_id']} 없음")
+    if state["stock_code"] not in profile.coverage:
+        raise ValueError(f"{state['stock_code']}는 {profile.analyst_id} 커버 종목이 아님")
+    corp_code, name = get_company(deps.conn, state["stock_code"])
+    as_of = state.get("as_of") or default_as_of(deps.conn, corp_code, state["fy"], state["q"])
+    return {"profile": profile, "corp_code": corp_code, "company_name": name, "as_of": as_of, "attempt_errors": []}
+
+
+def fetch_financials(state: DraftState, deps: Deps) -> DraftState:
+    rows = get_quarterly(deps.conn, state["corp_code"], state["as_of"])
+    if not any((r.fiscal_year, r.quarter) == (state["fy"], state["q"]) for r in rows):
+        raise ValueError(f"as_of {state['as_of']} 시점에 {state['q']}Q{state['fy'] % 100:02d} 실적이 공개되지 않음")
+    return {"rows": rows}
+
+
+def retrieve_kg(state: DraftState, deps: Deps) -> DraftState:
+    paths = deps.retrieve_kg(f"KR:{state['stock_code']}", state["as_of"], state["profile"].retrieval.kg_limit)
+    late = [e.source_doc for p in paths for e in p.edges if e.source_date > state["as_of"]]
+    if late:  # 불변식 2: 검색 함수가 as_of 필터를 빠뜨렸다. 거르지 않고 멈춘다
+        raise ValueError(f"as_of {state['as_of']} 이후 관계가 반환됨: {late}")
+    return {"kg_paths": paths}
+
+
+def _related_corp_codes(conn: psycopg.Connection, paths: list[KGPath]) -> list[str]:
+    stock_codes = sorted(
+        {m[1] for p in paths for e in p.edges for cid in (e.source, e.target) if (m := _KR_ID.match(cid))}
+    )
+    if not stock_codes:
+        return []
+    return [r[0] for r in conn.execute("SELECT corp_code FROM companies WHERE stock_code = ANY(%s)", (stock_codes,))]
+
+
+def retrieve_chunks(state: DraftState, deps: Deps) -> DraftState:
+    profile = state["profile"]
+    corp_codes = list(dict.fromkeys([state["corp_code"], *_related_corp_codes(deps.conn, state["kg_paths"])]))
+    query = f"{state['company_name']} {state['q']}Q{state['fy'] % 100:02d} 실적 " + " ".join(profile.focus_kpis)
+    chunks = deps.retrieve_chunks(query, corp_codes, state["as_of"], profile.retrieval.chunks_top_k)
+    late = [c.doc_id for c in chunks if c.doc_date > state["as_of"]]
+    if late:  # 불변식 2
+        raise ValueError(f"as_of {state['as_of']} 이후 청크가 반환됨: {late}")
+    return {"chunks": chunks}
+
+
+def _fmt_paths(paths: list[KGPath]) -> str:
+    lines = []
+    for p in paths:
+        a, b = p.edges
+        mark = " (가상)" if a.is_synthetic or b.is_synthetic else ""
+        lines.append(f"- {a.source} -{a.relation}-> {a.target} -{b.relation}-> {b.target}{mark}"
+                     f" | 근거: {a.evidence} / {b.evidence}")  # fmt: skip
+    return "\n".join(lines) or "(없음)"
+
+
+def _fmt_chunks(chunks: list[RetrievedChunk]) -> str:
+    rows = [f"- {c.doc_id} | {c.doc_name or '-'}{' (가상)' if c.is_synthetic else ''} | {c.doc_date} | {c.text}"
+            for c in chunks]  # fmt: skip
+    return "\n".join(rows) or "(없음)"
+
+
+def draft(state: DraftState, deps: Deps) -> DraftState:
+    system_t, user_t = load_prompt(deps.prompt_version)
+    profile = state["profile"]
+    previous = state["attempt_errors"][-1] if state["attempt_errors"] else []
+    retry = ""
+    if previous:
+        retry = "\n[이전 시도 오류] 아래를 모두 고쳐서 다시 써라.\n" + "\n".join(
+            f"- {e.rule} / {e.field} / {e.text or '(빈 값)'}: {e.detail}" for e in previous
+        )
+    system = system_t.substitute(banned_terms=", ".join(profile.banned_terms), tone=profile.tone,
+                                 focus_kpis=", ".join(profile.focus_kpis))  # fmt: skip
+    user = user_t.substitute(
+        company_name=state["company_name"], stock_code=state["stock_code"], quarter_label=quarter_label(state),
+        as_of=state["as_of"].isoformat(), table=render_table(state["rows"], state["fy"], state["q"]),
+        kg_paths=_fmt_paths(state["kg_paths"]), chunks=_fmt_chunks(state["chunks"]), retry_errors=retry,
+    )  # fmt: skip
+    result = deps.llm.generate(system, user, DraftOutput.model_json_schema(), temperature=0.0, max_tokens=MAX_TOKENS)
+    try:
+        output = DraftOutput.model_validate(result.parsed_json)
+    except ValidationError as e:
+        raise LLMError(f"{result.model_id} 출력이 DraftOutput 스키마와 다름: {e.error_count()}건") from e
+    return {"output": output, "model_id": result.model_id, "llm_ms": state.get("llm_ms", 0) + result.latency_ms}
+
+
+def verify_node(state: DraftState, deps: Deps) -> DraftState:
+    ctx = VerifyContext(
+        rows=state["rows"], fy=state["fy"], q=state["q"], chunk_texts=tuple(c.text for c in state["chunks"]),
+        known_ids=frozenset(c.doc_id for c in state["chunks"]), banned_terms=state["profile"].banned_terms,
+    )  # fmt: skip
+    return {"attempt_errors": [*state["attempt_errors"], verify(state["output"], ctx)]}
+
+
+def after_verify(state: DraftState) -> str:
+    """오류가 있고 재생성 횟수가 남았으면 draft로, 아니면 render로."""
+    attempts = state["attempt_errors"]
+    return "draft" if attempts[-1] and len(attempts) <= MAX_REGENERATIONS else "render"
+
+
+def render(state: DraftState, deps: Deps) -> DraftState:
+    report = build_report(state["attempt_errors"])
+    warning = None
+    if report.final_status == "warning":
+        warning = f"재생성 {MAX_REGENERATIONS}회 후에도 남은 오류 {len(report.errors)}건: " + ", ".join(
+            f"{e.rule}({e.text or e.field})" for e in report.errors
+        )
+    sources = {
+        c.doc_id: SourceDoc(c.doc_id, c.doc_name or c.doc_id, c.doc_date, c.is_synthetic) for c in state["chunks"]
+    }
+    md = render_report(state["company_name"], state["stock_code"], state["rows"], state["fy"], state["q"],
+                       state["output"], state["profile"].disclaimer, sources, warning)  # fmt: skip
+    return {"report": report, "output_md": md}
+
+
+def save(state: DraftState, deps: Deps, started: float) -> DraftState:
+    draft_id = insert_draft(deps.conn, {
+        "analyst_id": state["analyst_id"], "corp_code": state["corp_code"], "fiscal_year": state["fy"],
+        "quarter": state["q"], "pipeline": "fingraph", "model_id": state["model_id"],
+        "prompt_version": deps.prompt_version, "as_of": state["as_of"],
+        "output_json": Jsonb(state["output"].model_dump()), "output_md": state["output_md"],
+        "attempts": state["report"].attempts, "verifier_report": Jsonb(state["report"].model_dump()),
+        "latency_ms": round((time.perf_counter() - started) * 1000),
+    })  # fmt: skip
+    return {"draft_id": draft_id}

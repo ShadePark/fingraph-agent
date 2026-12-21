@@ -1,11 +1,12 @@
 """계약 파일 (Claude만 수정, 변경은 docs/contract_requests.md로 요청).
 
-LLM 출력(SPEC 6.3), Verifier 리포트(SPEC 7.5), 분기 실적 행(SPEC 4.5), API 요청·응답(SPEC 11).
+LLM 출력(SPEC 6.3), Verifier 리포트(SPEC 7.5), 분기 실적 행(SPEC 4.5), API 요청·응답(SPEC 11),
+검색 결과와 검색 함수 시그니처(SPEC 4.5 chunks, 5장 KG, 6.2 retrieve_kg·retrieve_chunks).
 금액은 원 단위 정수, 값이 없으면 None("미기재"). 십억원 변환은 render 단계에서 한 번만 한다.
 """
 
 from datetime import date
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -101,3 +102,46 @@ class FeedbackRequest(_Frozen):
     is_approved: bool
     error_type: Literal["수치오류", "출처누락", "인과비약", "기타"] | None = None
     analyst_edit: str | None = None
+
+
+# --- 검색 (SPEC 6.2 retrieve_kg·retrieve_chunks). knowledge 담당이 구현하고 agent가 주입받아 쓴다.
+class RetrievedChunk(_Frozen):
+    """chunks 테이블 한 행 (SPEC 4.5). doc_date <= as_of인 것만 돌려줘야 한다."""
+
+    doc_id: str  # rcept_no 또는 메모 파일명. Verifier 출처 ID와 같은 값
+    source_type: Literal["dart", "concall", "memo"]
+    doc_name: str | None
+    doc_date: date
+    corp_code: str | None
+    text: str
+    is_synthetic: bool  # 가상 메모(SYN_)면 True → 출처에 "가상" 표시
+
+
+class KGEdge(_Frozen):
+    """Neo4j 관계 1개 (SPEC 5장). source_date <= as_of인 것만 돌려줘야 한다."""
+
+    source: str  # canonical_id (예: KR:000660, EXT:NVIDIA)
+    relation: Literal["SUPPLIES_TO", "COMPETES_WITH", "AFFECTS"]
+    target: str  # canonical_id
+    source_doc: str
+    source_date: date
+    evidence: str  # 짧은 근거 문장
+    is_synthetic: bool
+
+
+class KGPath(_Frozen):
+    """기준 기업에서 시작하는 2-hop 경로: (c)-[r1]-(x)-[r2]-(y)."""
+
+    edges: tuple[KGEdge, KGEdge]
+
+
+class ChunkRetriever(Protocol):
+    def __call__(self, query: str, corp_codes: list[str], as_of: date, k: int) -> list[RetrievedChunk]:
+        """pgvector exact search. SQL에 doc_date <= as_of 조건, corp_codes 중 하나이거나 corp_code가 없는 청크."""
+        ...
+
+
+class KGRetriever(Protocol):
+    def __call__(self, canonical_id: str, as_of: date, limit: int) -> list[KGPath]:
+        """SPEC 5장 2-hop 조회. Cypher에 source_date <= date($as_of) 조건."""
+        ...

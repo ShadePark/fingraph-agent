@@ -16,6 +16,8 @@ dependencies = [
     "psycopg[binary]>=3",
     "boto3",
     "streamlit",
+    "langgraph",
+    "neo4j",
 ]
 
 [project.optional-dependencies]

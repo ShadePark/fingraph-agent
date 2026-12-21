@@ -1,0 +1,108 @@
+"""Streamlit UI 전용 FastAPI HTTP 클라이언트.
+
+mock_service로 폴백하지 않고 FastAPI 서버와 HTTP로만 통신한다.
+"""
+
+import os
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
+
+import requests
+from pydantic import TypeAdapter
+
+from fingraph.schemas import DraftRequest, DraftResponse, FeedbackRequest
+
+DEFAULT_API_BASE_URL = "http://localhost:8000"
+API_BASE_URL_ENV = "API_BASE_URL"
+DEFAULT_TIMEOUT_S = 5.0
+
+_DRAFT_LIST_ADAPTER = TypeAdapter(list[DraftResponse])
+
+
+class ApiConnectionError(RuntimeError):
+    """FastAPI 서버에 연결할 수 없을 때 발생한다."""
+
+
+class ApiResponseError(RuntimeError):
+    """FastAPI 서버가 4xx/5xx 응답을 반환했을 때 발생한다."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class AnalystOption:
+    analyst_id: str
+    coverage: tuple[str, ...]
+    focus_kpis: tuple[str, ...]
+    disclaimer: str
+
+
+def resolve_api_base_url() -> str:
+    raw = os.environ.get(API_BASE_URL_ENV, DEFAULT_API_BASE_URL).strip()
+    return (raw or DEFAULT_API_BASE_URL).rstrip("/")
+
+
+def _extract_error_detail(resp: requests.Response) -> str:
+    try:
+        payload = resp.json()
+    except ValueError:
+        return f"API 요청이 실패했습니다 (HTTP {resp.status_code})."
+    if isinstance(payload, dict) and isinstance(payload.get("detail"), str):
+        return payload["detail"]
+    return f"API 요청이 실패했습니다 (HTTP {resp.status_code})."
+
+
+class FinGraphApiClient:
+    """FastAPI 엔드포인트를 호출하는 얇은 HTTP 클라이언트."""
+
+    def __init__(self, base_url: str | None = None, timeout_s: float = DEFAULT_TIMEOUT_S) -> None:
+        self.base_url = (base_url or resolve_api_base_url()).rstrip("/")
+        self.timeout_s = timeout_s
+
+    def _request(self, method: str, path: str, json_body: dict[str, Any] | None = None) -> Any:
+        url = f"{self.base_url}{path}"
+        try:
+            resp = requests.request(method, url, json=json_body, timeout=self.timeout_s)
+        except requests.RequestException as e:
+            raise ApiConnectionError(
+                f"FastAPI 서버({self.base_url})에 연결할 수 없습니다. API 서버 실행 상태를 확인해 주세요."
+            ) from e
+
+        if resp.status_code >= 400:
+            raise ApiResponseError(resp.status_code, _extract_error_detail(resp))
+
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise ApiResponseError(resp.status_code, "API 응답 형식을 해석할 수 없습니다.") from e
+
+    def list_analysts(self) -> tuple[AnalystOption, ...]:
+        data = self._request("GET", "/analysts")
+        return tuple(
+            AnalystOption(
+                analyst_id=item["analyst_id"],
+                coverage=tuple(item["coverage"]),
+                focus_kpis=tuple(item["focus_kpis"]),
+                disclaimer=item["disclaimer"],
+            )
+            for item in data
+        )
+
+    def list_drafts(self) -> tuple[DraftResponse, ...]:
+        data = self._request("GET", "/drafts")
+        return tuple(_DRAFT_LIST_ADAPTER.validate_python(data))
+
+    def get_draft(self, draft_id: UUID) -> DraftResponse:
+        data = self._request("GET", f"/drafts/{draft_id}")
+        return DraftResponse.model_validate(data)
+
+    def request_draft(self, req: DraftRequest) -> DraftResponse:
+        data = self._request("POST", "/drafts", json_body=req.model_dump(mode="json"))
+        return DraftResponse.model_validate(data)
+
+    def submit_feedback(self, req: FeedbackRequest) -> dict[str, Any]:
+        return self._request("POST", "/feedback", json_body=req.model_dump(mode="json"))

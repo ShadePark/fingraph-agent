@@ -3,7 +3,7 @@
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from functools import cache
 from pathlib import Path
@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from fingraph.agent.state import DraftState
 from fingraph.config import AnalystProfile
 from fingraph.db.repo import default_as_of, get_company, get_disclosures, get_quarterly, insert_draft
+from fingraph.estimates import comparison_for, estimates_enabled
 from fingraph.llm.llm_client import LLMClient, LLMError
 from fingraph.render.report import SourceDoc, quarter_label, render_report, render_table
 from fingraph.schemas import ChunkRetriever, DraftOutput, KGPath, KGRetriever, RetrievedChunk
@@ -43,6 +44,7 @@ class Deps:
     retrieve_chunks: ChunkRetriever
     retrieve_kg: KGRetriever
     prompt_version: str = "draft_v1"
+    estimates_enabled: bool = field(default_factory=estimates_enabled)
 
 
 @cache
@@ -73,13 +75,17 @@ def load_profile(state: DraftState, deps: Deps) -> DraftState:
 
 def fetch_financials(state: DraftState, deps: Deps) -> DraftState:
     rows = get_quarterly(deps.conn, state["corp_code"], state["as_of"])
-    if not any((r.fiscal_year, r.quarter) == (state["fy"], state["q"]) for r in rows):
+    cur = next((r for r in rows if (r.fiscal_year, r.quarter) == (state["fy"], state["q"])), None)
+    if cur is None:
         raise ValueError(f"as_of {state['as_of']} 시점에 {state['q']}Q{state['fy'] % 100:02d} 실적이 공개되지 않음")
     # 실적표 출처 공시(당기·직전·전년동기). get_quarterly가 as_of로 거른 행이라 as_of 이후 공시는 없다.
     keys = {(state["fy"] - 1, state["q"]), (state["fy"], state["q"]),
             (state["fy"] - 1, 4) if state["q"] == 1 else (state["fy"], state["q"] - 1)}  # fmt: skip
     filings = get_disclosures(deps.conn, [r.rcept_no for r in rows if (r.fiscal_year, r.quarter) in keys])
-    return {"rows": rows, "filings": filings}
+    result: DraftState = {"rows": rows, "filings": filings}
+    if deps.estimates_enabled:
+        result["comparison"] = comparison_for(state["analyst_id"], state["stock_code"], cur, state["as_of"])
+    return result
 
 
 def _check_path(p: KGPath, cid: str) -> None:
@@ -178,7 +184,10 @@ def draft(state: DraftState, deps: Deps) -> DraftState:
             system, user, DraftOutput.model_json_schema(), temperature=0.0, max_tokens=MAX_TOKENS
         )
         try:
-            return {"output": DraftOutput.model_validate(result.parsed_json), "model_id": result.model_id}
+            output = DraftOutput.model_validate(result.parsed_json)
+            if comparison := state.get("comparison"):
+                output = comparison.with_summary(output)
+            return {"output": output, "model_id": result.model_id}
         except ValidationError as e:
             log.warning("%s 출력이 DraftOutput 스키마와 다름 %d건 (시도 %d/%d)",
                         result.model_id, e.error_count(), attempt + 1, SCHEMA_RETRIES + 1)  # fmt: skip
@@ -193,6 +202,7 @@ def verify_node(state: DraftState, deps: Deps) -> DraftState:
     ctx = VerifyContext(
         rows=state["rows"], fy=state["fy"], q=state["q"], chunk_texts=tuple(c.text for c in state["chunks"]),
         known_ids=_known_ids(state), banned_terms=state["profile"].banned_terms,
+        comparison=state.get("comparison"),
     )  # fmt: skip
     return {"attempt_errors": [*state["attempt_errors"], verify(state["output"], ctx)]}
 
@@ -215,7 +225,8 @@ def render(state: DraftState, deps: Deps) -> DraftState:
         c.doc_id: SourceDoc(c.doc_id, c.doc_name or c.doc_id, c.doc_date, c.is_synthetic) for c in state["chunks"]
     }
     md = render_report(state["company_name"], state["stock_code"], state["rows"], state["fy"], state["q"],
-                       state["output"], state["profile"].disclaimer, sources, warning)  # fmt: skip
+                       state["output"], state["profile"].disclaimer, sources, warning,
+                       comparison=state.get("comparison"))  # fmt: skip
     return {"report": report, "output_md": md}
 
 

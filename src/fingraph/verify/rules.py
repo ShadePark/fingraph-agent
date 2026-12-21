@@ -1,9 +1,10 @@
-"""Verifier 규칙 1~4와 리포트 (SPEC 7장). LLM이 쓴 문장만 검사한다(실적표는 코드가 그린다)."""
+"""Verifier 규칙 1~4와 리포트 (SPEC 7장). 요약과 본문을 검사한다(실적표는 코드가 그린다)."""
 
 import re
 from dataclasses import dataclass
 from decimal import Decimal
 
+from fingraph.estimates import EstimateComparison
 from fingraph.metrics import ChangeKind, compare, opm, opm_change_pp
 from fingraph.schemas import DraftOutput, QuarterRow, VerifierError, VerifierReport
 from fingraph.verify.numbers import ExtractedNumber, Kind, extract_numbers
@@ -27,6 +28,7 @@ class VerifyContext:
     chunk_texts: tuple[str, ...]  # 이번 실행에서 주입된 청크 원문
     known_ids: frozenset[str]  # 이번 실행에서 주입된 청크·공시의 doc_id (DB에 있는 것만)
     banned_terms: tuple[str, ...]  # analysts/*.yaml banned_terms
+    comparison: EstimateComparison | None = None
 
 
 def _texts(output: DraftOutput) -> list[tuple[str, str]]:
@@ -44,8 +46,8 @@ def _rows(ctx: VerifyContext) -> tuple[QuarterRow | None, QuarterRow | None, Qua
 Allowed = dict[Kind, list[tuple[Decimal, bool]]]  # (값, 부호까지 대조할지)
 
 
-def allowed_values(ctx: VerifyContext) -> Allowed:
-    """SQL 원천값(원) ∪ 파생 OPM·증감률(%)·OPM 변화(%p) ∪ 주입 청크 원문의 숫자.
+def allowed_values(ctx: VerifyContext, *, include_estimates: bool = True) -> Allowed:
+    """SQL 원천값(원) ∪ 파생 비율·변화폭 ∪ 주입 청크 원문의 숫자 ∪ 선택한 추정치 대비 변화.
 
     SQL에서 계산한 비율·변화폭은 부호가 확실하므로 문장에 부호를 명시했으면 부호까지 맞춘다.
     금액과 청크 숫자는 절댓값으로 대조한다("57.9% 감소"처럼 부호를 말로 쓰는 경우가 정상이다).
@@ -70,7 +72,17 @@ def allowed_values(ctx: VerifyContext) -> Allowed:
     for chunk in ctx.chunk_texts:
         for n in extract_numbers(chunk):
             allowed[n.kind].append((n.value, False))
+    if include_estimates and ctx.comparison:
+        _add_estimates(allowed, ctx.comparison)
     return allowed
+
+
+def _add_estimates(allowed: Allowed, comparison: EstimateComparison) -> None:
+    for change in (comparison.revenue, comparison.op_income, comparison.net_income_ctl):
+        if change.pct is not None:
+            allowed["pct"].append((Decimal(str(change.pct)), True))
+    if comparison.margin_pp is not None:
+        allowed["pp"].append((Decimal(str(comparison.margin_pp)), True))
 
 
 def _non_pct_pairs(ctx: VerifyContext) -> list[tuple[str, str]]:
@@ -95,11 +107,22 @@ def _matches(num: ExtractedNumber, allowed: Allowed) -> bool:
 
 
 def _check_numbers(output: DraftOutput, ctx: VerifyContext) -> list[VerifierError]:
-    allowed = allowed_values(ctx)
+    # 추정치 대비 비율이 다른 문장의 QoQ·YoY 오류를 통과시키지 않도록 분리한다.
+    ordinary = allowed_values(ctx, include_estimates=False)
+    estimates: Allowed = {"money": [], "pct": [], "pp": []}
+    if ctx.comparison:
+        _add_estimates(estimates, ctx.comparison)
     pairs = _non_pct_pairs(ctx)
     errors: list[VerifierError] = []
     for field, text in _texts(output):
         for sentence in _SENTENCE_END.split(text):
+            allowed = ordinary
+            if ctx.comparison and "추정치" in sentence:
+                if field != "signal" or sentence != ctx.comparison.summary:
+                    detail = "추정치 비교 수치·방향 또는 가상 표시 불일치"
+                    errors.append(VerifierError(rule="number", field=field, text=sentence, detail=detail))
+                    continue
+                allowed = estimates
             hit = [(m, d) for m, d in pairs if METRIC_WORDS[m].search(sentence) and DIRECTION_WORDS[d].search(sentence)]
             for num in extract_numbers(sentence):
                 if hit and num.kind == "pct":

@@ -23,3 +23,4 @@ Claude는 작업을 시작할 때마다 이 파일부터 읽고 `대기` 요청�
 | 2026-12-21 | Codex (knowledge) | api/pipeline_service.py, tests/test_api_pipeline.py | 근거 조회 SQL에 doc_date <= draft_as_of와 문서 ID 일치 조건 추가. 저장 청크·양쪽 관계의 미래 날짜 거부 | python-reviewer HIGH. d564ff9 병합 전 시점 누수 및 임시 ID 오연결 차단 | 대기 |
 | 2026-12-21 | Codex (knowledge) | src/fingraph/agent/nodes.py, api/pipeline_service.py, 관련 테스트 | 평가용 kg_paths 유지, 본문·출처·날짜·가상 표시를 포함한 주입 근거 별도 저장 및 복원. 구형 6튜플은 근거 표시 생략 | python-reviewer HIGH. d564ff9에서 가상 관계가 실제 출처로 표시되는 문제 수정 후 병합 | 대기 |
 | 2026-12-21 | Codex (knowledge) | ui/app.py, 관련 테스트 | 동일 분기에서 다른 캐시 선택 시 실시간 결과 우선 상태 해제 | python-reviewer MEDIUM. 선택한 초안과 화면 불일치 방지 | 대기 |
+| 2026-12-21 | Codex (knowledge) | SPEC.md §10 | 사용자 승인으로 애널리스트 CSV 추정치 대비 실적 비교에 한해 예외 적용. 병합 시 Claude Code가 SPEC에 반영 | 기본 꺼짐, 평가·프롬프트 유지, 작성일 ≤ as_of, 가상 추정치 명시. 계약 파일·DB 스키마 유지 | 대기 |

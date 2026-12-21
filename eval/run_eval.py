@@ -84,6 +84,7 @@ def _evaluate(item: Question, pipeline: Pipeline, provider: Provider) -> dict[st
             analysts=load_analysts(),
             retrieve_chunks=VectorSearch(conn, OllamaEmbedder()),
             retrieve_kg=kg,
+            estimates_enabled=False,  # 실행 환경의 플래그와 무관하게 기존 평가 입력·출력 고정
         )
         run = run_draft if pipeline == "fingraph" else run_baseline
         result = run(deps, item.analyst_id, item.stock_code, item.fy, item.q, item.as_of)

@@ -6,6 +6,7 @@
 from dataclasses import dataclass
 from datetime import date
 
+from fingraph.estimates import EstimateComparison
 from fingraph.metrics import MISSING, compare, opm, opm_change_pp, round_half_up, to_bn
 from fingraph.schemas import DraftOutput, QuarterRow
 
@@ -44,7 +45,28 @@ def _get(row: QuarterRow | None, field: str) -> int | None:
     return None if row is None else getattr(row, field)
 
 
-def render_table(rows: list[QuarterRow], fy: int, q: int) -> str:
+def estimate_disclaimer(disclaimer: str, comparison: EstimateComparison) -> str:
+    return disclaimer.replace("추정치·투자의견 미포함", f"{comparison.source} 포함 · 투자의견 미포함")
+
+
+def add_estimate_column(table: str, comparison: EstimateComparison) -> str:
+    """실적표와 모의 초안에 같은 열을 붙인다. 표시된 금액을 역산하지 않는다."""
+    header, separator, *lines, source = table.splitlines()
+    cells = {
+        "매출액": comparison.revenue.label(),
+        "영업이익": comparison.op_income.label(),
+        "영업이익률 (%)": _pp(comparison.margin_pp),
+        "지배순이익": comparison.net_income_ctl.label(),
+    }
+    rows = [f"{header} 추정치 대비(%) |", f"{separator} ---: |"]
+    for line in lines:
+        metric = line.split("|")[1].strip()
+        rows.append(f"{line} {cells[metric]} |")
+    rows.extend(["", f"{source} · {comparison.source} (작성일 {comparison.written_at})"])
+    return "\n".join(rows)
+
+
+def render_table(rows: list[QuarterRow], fy: int, q: int, comparison: EstimateComparison | None = None) -> str:
     """열은 시간 순서(전년동기 → 직전분기 → 당기). 비교 분기 행이 없으면 값과 증감은 "미기재"."""
     by_q = {(r.fiscal_year, r.quarter): r for r in rows}
     cur = by_q.get((fy, q))
@@ -68,7 +90,8 @@ def render_table(rows: list[QuarterRow], fy: int, q: int) -> str:
     lines.append(_item_line(*ITEMS[2], cols, prev, yago, cur))
     basis = ", 별도 기준" if cur.basis == "OFS" else ""
     lines.append(f"자료: 전자공시(접수번호 {cur.rcept_no}{basis})")
-    return "\n".join(lines)
+    table = "\n".join(lines)
+    return add_estimate_column(table, comparison) if comparison else table
 
 
 def _item_line(
@@ -108,8 +131,11 @@ def render_report(
     disclaimer: str,
     sources: dict[str, SourceDoc],
     warning: str | None = None,
+    comparison: EstimateComparison | None = None,
 ) -> str:
-    table = render_table(rows, fy, q)
+    table = render_table(rows, fy, q, comparison)
+    if comparison:
+        disclaimer = estimate_disclaimer(disclaimer, comparison)
     cur = next(r for r in rows if (r.fiscal_year, r.quarter) == (fy, q))
     head = f"# {company_name} ({stock_code}) {quarter_label(fy, q, cur)} 실적 코멘트 초안\n> {disclaimer}\n"
     if warning:

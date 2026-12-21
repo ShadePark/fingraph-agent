@@ -2,15 +2,19 @@
 
 from dataclasses import fields
 from datetime import date
+from uuid import UUID
 
 import pytest
 import requests
 
 from api.mock_service import MockDraftService
+from fingraph.schemas import DraftRequest, KGEdge, KGPath, RetrievedChunk, VerifierReport
 from ui import api_client
 from ui.formatting import (
     ReportSections,
     build_quarter_options,
+    format_chunk_card_html,
+    format_kg_path_html,
     format_source_badges_html,
     format_text_html,
     format_verifier_badge,
@@ -69,11 +73,13 @@ def test_format_verifier_badge_green_for_pass_and_yellow_with_reasons_for_warnin
     none_badge = format_verifier_badge(None)
 
     assert pass_badge.status == "pass"
+    assert pass_badge.regenerations == 0
     assert "badge-pass" in pass_badge.badge_html
     assert "#dcfce7" in pass_badge.badge_html
     assert pass_badge.reasons == ()
 
     assert warn_badge.status == "warning"
+    assert warn_badge.regenerations == 2
     assert "badge-warning" in warn_badge.badge_html
     assert "#fef9c3" in warn_badge.badge_html
     assert len(warn_badge.reasons) == 1
@@ -81,7 +87,14 @@ def test_format_verifier_badge_green_for_pass_and_yellow_with_reasons_for_warnin
     assert "목표주가" in warn_badge.reasons[0]
 
     assert none_badge.status == "none"
+    assert none_badge.regenerations == 0
     assert none_badge.label == "해당 없음"
+
+    retried_pass = format_verifier_badge(
+        VerifierReport(detected=1, corrected=1, attempts=2, final_status="pass", errors=[])
+    )
+    assert retried_pass.regenerations == 1
+    assert "재생성 1회" in retried_pass.summary
 
 
 def test_synthetic_source_gets_virtual_badge_and_disclosure_does_not():
@@ -133,3 +146,165 @@ def test_build_quarter_options_derives_recent_quarters_dynamically():
     assert options[:4] == [(2027, 2), (2027, 1), (2026, 4), (2026, 3)]
     assert (2026, 3) in matched_options
     assert matched_options[0] == (2026, 3)
+
+
+def test_format_chunk_card_and_kg_path_include_virtual_badge_and_escape_html():
+    chunk = RetrievedChunk(
+        chunk_id=1,
+        doc_id="SYN_memo_01.md",
+        source_type="memo",
+        doc_name="<b>탐방 메모</b>",
+        doc_date=date(2026, 10, 20),
+        corp_code="00164779",
+        text="수요 확대 <script>x</script>",
+        is_synthetic=True,
+    )
+    dart_chunk = chunk.model_copy(
+        update={"chunk_id": 2, "doc_id": "20261028800036", "source_type": "dart", "is_synthetic": False}
+    )
+    path = KGPath(
+        edges=(
+            KGEdge(
+                source="KR:000660",
+                relation="SUPPLIES_TO",
+                target="EXT:CUST_A",
+                source_doc="SYN_memo_01.md",
+                source_date=date(2026, 10, 20),
+                evidence="HBM 공급",
+                is_synthetic=True,
+            ),
+            KGEdge(
+                source="EXT:CUST_A",
+                relation="AFFECTS",
+                target="KR:042700",
+                source_doc="SYN_memo_01.md",
+                source_date=date(2026, 10, 20),
+                evidence="장비 수요",
+                is_synthetic=False,
+            ),
+        )
+    )
+    compact_path = KGPath(
+        edges=(
+            KGEdge(
+                source="EXT:SUPPLIER",
+                relation="SUPPLIES_TO",
+                target="KR:000660",
+                source_doc="",
+                source_date=date(2026, 10, 28),
+                evidence="",
+                is_synthetic=True,
+            ),
+            KGEdge(
+                source="EXT:SUPPLIER",
+                relation="AFFECTS",
+                target="KR:042700",
+                source_doc="",
+                source_date=date(2026, 10, 28),
+                evidence="",
+                is_synthetic=True,
+            ),
+        )
+    )
+    real_path = KGPath(
+        edges=(
+            KGEdge(
+                source="KR:000660",
+                relation="SUPPLIES_TO",
+                target="EXT:CUST_A",
+                source_doc="20261028800036",
+                source_date=date(2026, 10, 28),
+                evidence="공시 근거",
+                is_synthetic=False,
+            ),
+            KGEdge(
+                source="EXT:CUST_A",
+                relation="AFFECTS",
+                target="KR:042700",
+                source_doc="20261028800036",
+                source_date=date(2026, 10, 28),
+                evidence="공시 근거",
+                is_synthetic=False,
+            ),
+        )
+    )
+
+    syn_html = format_chunk_card_html(chunk)
+    dart_html = format_chunk_card_html(dart_chunk)
+    kg_html = format_kg_path_html(path)
+    compact_kg_html = format_kg_path_html(compact_path)
+    real_kg_html = format_kg_path_html(real_path)
+
+    assert "synthetic-badge" in syn_html
+    assert "<script>" not in syn_html
+    assert "&lt;b&gt;탐방 메모&lt;/b&gt;" in syn_html
+    assert "synthetic-badge" not in dart_html
+    assert "KR:000660 ─[SUPPLIES_TO]→ EXT:CUST_A ─[AFFECTS]→ KR:042700" in kg_html
+    assert "synthetic-badge" in kg_html
+    assert "EXT:SUPPLIER ─[SUPPLIES_TO]→ KR:000660 / EXT:SUPPLIER ─[AFFECTS]→ KR:042700" in compact_kg_html
+    assert "synthetic-badge" in compact_kg_html
+    assert ">가상<" in compact_kg_html
+    assert "1-hop 근거" not in compact_kg_html
+    assert "synthetic-badge" not in real_kg_html
+
+
+def test_api_client_uses_live_timeout_and_access_code_header(monkeypatch):
+    captured: list[dict] = []
+    mock_draft = MockDraftService().list_drafts()[0].model_dump(mode="json")
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return mock_draft
+
+    def fake_request(method, url, *, json=None, headers=None, timeout=None):
+        captured.append({"method": method, "url": url, "headers": headers, "timeout": timeout})
+        return FakeResp()
+
+    monkeypatch.setattr(api_client.requests, "request", fake_request)
+    client = api_client.FinGraphApiClient(base_url="http://localhost:8000")
+
+    client.request_draft(
+        DraftRequest(analyst_id="memory", stock_code="000660", fy=2026, q=3, mode="live"),
+        access_code="my-code",
+    )
+    client.request_draft(DraftRequest(analyst_id="memory", stock_code="000660", fy=2026, q=3, mode="cached"))
+
+    assert captured[0]["headers"] == {"X-Access-Code": "my-code"}
+    assert captured[0]["timeout"] == api_client.LIVE_TIMEOUT_S
+    assert captured[1]["headers"] is None
+    assert captured[1]["timeout"] == api_client.DEFAULT_TIMEOUT_S
+
+
+def test_api_client_get_evidence_parses_empty_and_populated_responses(monkeypatch):
+    payload = {
+        "chunks": [
+            {
+                "chunk_id": 7,
+                "doc_id": "SYN_memo.md",
+                "source_type": "memo",
+                "doc_name": "메모",
+                "doc_date": "2026-10-20",
+                "corp_code": "00164779",
+                "text": "근거 문장",
+                "is_synthetic": True,
+            }
+        ],
+        "kg_paths": [],
+    }
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return payload
+
+    monkeypatch.setattr(api_client.requests, "request", lambda *a, **kw: FakeResp())
+    client = api_client.FinGraphApiClient(base_url="http://localhost:8000")
+
+    evidence = client.get_evidence(UUID("00000000-0000-4000-8000-000000000001"))
+
+    assert len(evidence.chunks) == 1
+    assert evidence.chunks[0].is_synthetic is True
+    assert evidence.kg_paths == ()

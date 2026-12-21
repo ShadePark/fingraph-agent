@@ -67,3 +67,44 @@ def test_check_db_reports_error_when_unreachable():
     params = {"host": "127.0.0.1", "user": "u", "password": "p", "dbname": "d", "port": "1"}
 
     assert main.check_db(params) == main.ERROR
+
+
+@pytest.mark.parametrize("ollama_value", [None, "", "   "])
+def test_health_ok_when_ollama_host_unset_for_ec2_bedrock_only(monkeypatch, ollama_value):
+    monkeypatch.setattr(main, "load_dotenv", lambda: None)
+    monkeypatch.setattr(main, "check_db", lambda params: main.OK)
+    monkeypatch.setattr(main, "check_ollama", lambda host, model: pytest.fail("OLLAMA_HOST 미설정 시 호출 금지"))
+    for name, value in {
+        "POSTGRES_USER": "u",
+        "POSTGRES_PASSWORD": "p",
+        "POSTGRES_DB": "d",
+    }.items():
+        monkeypatch.setenv(name, value)
+    if ollama_value is None:
+        monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    else:
+        monkeypatch.setenv("OLLAMA_HOST", ollama_value)
+
+    with TestClient(main.app) as c:
+        resp = c.get("/health")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "db": "ok", "ollama": "미설정", "neo4j": "미설정"}
+
+
+def test_health_503_when_db_down_and_ollama_unset(monkeypatch):
+    monkeypatch.setattr(main, "load_dotenv", lambda: None)
+    monkeypatch.setattr(main, "check_db", lambda params: main.ERROR)
+    for name, value in {
+        "POSTGRES_USER": "u",
+        "POSTGRES_PASSWORD": "p",
+        "POSTGRES_DB": "d",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+
+    with TestClient(main.app) as c:
+        resp = c.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json() == {"status": "error", "db": "error", "ollama": "미설정", "neo4j": "미설정"}

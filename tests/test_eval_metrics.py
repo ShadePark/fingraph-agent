@@ -88,7 +88,7 @@ def test_report_table_counts_judged_tags_and_marks_the_rest_unmeasured(tmp_path)
     table = build_table(FIX / "gold_sample.jsonl", tmp_path / "results", tmp_path / "tags")
 
     assert "| 조합 (N=2) |" in table
-    assert "| FinGraph + Claude | 1/2 | 1/1 | 미측정 (판정 1/2) | 탐지 3 / 보정 1 |" in table
+    assert "| FinGraph + Claude | 1/2 | 1/1 | 미측정 (판정 1/2) | 탐지 3 / 보정 1 (결과 1/2건) |" in table
     assert "| Baseline + Claude | 미측정 | 미측정 | 미측정 | 해당 없음 |" in table
 
 

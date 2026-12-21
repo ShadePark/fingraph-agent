@@ -35,13 +35,16 @@ def _count(tags: list[dict[str, str]], column: str, denominator: int) -> str:
     return f"{sum(v == '1' for v in values)}/{denominator}"
 
 
-def _verifier(pipeline: str, results: dict[str, dict[str, Any]] | None) -> str:
+def _verifier(pipeline: str, results: dict[str, dict[str, Any]] | None, n: int) -> str:
     if pipeline == "baseline":
         return NOT_APPLICABLE
     if not results:
         return NOT_MEASURED
     reports = [r["verifier_report"] for r in results.values() if r.get("verifier_report")]
-    return f"탐지 {sum(r['detected'] for r in reports)} / 보정 {sum(r['corrected'] for r in reports)}"
+    cell = f"탐지 {sum(r['detected'] for r in reports)} / 보정 {sum(r['corrected'] for r in reports)}"
+    return (
+        cell if len(reports) == n else f"{cell} (결과 {len(reports)}/{n}건)"
+    )  # 일부만 실행된 조합을 완료처럼 보이지 않게
 
 
 def build_table(
@@ -65,7 +68,7 @@ def build_table(
             cells = [_count(tags, "number_ok", n), _count(tags, "hop2", n_hop), _count(tags, "source_ok", n)]
         else:
             cells = [NOT_MEASURED] * 3
-        lines.append(f"| {label} | " + " | ".join([*cells, _verifier(pipeline, results)]) + " |")
+        lines.append(f"| {label} | " + " | ".join([*cells, _verifier(pipeline, results, n)]) + " |")
     return "\n".join(lines)
 
 

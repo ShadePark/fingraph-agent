@@ -3,10 +3,10 @@
 - 시작 시점에는 DB 접속이나 LLM 클라이언트 초기화를 하지 않고, 실제 요청 시점에 지연 연결한다.
 - 모든 SQL은 파라미터 바인딩만 사용하며, 조회 쿼리는 as_of 이하 조건을 강제한다.
 - call_quota 테이블로 일일 호출 상한(demo.daily_cap)을 원자적으로 검사한다.
+- 근거 조회(get_evidence)는 인메모리 캐시 없이 DB의 drafts.retrieval 컬럼(및 chunks 원문)에서 직접 읽는다.
 """
 
 import logging
-import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, date, datetime
@@ -15,6 +15,7 @@ from uuid import UUID
 
 import psycopg
 from psycopg.rows import dict_row
+from pydantic import ValidationError
 
 from api.service import (
     DraftEvidence,
@@ -33,6 +34,7 @@ from fingraph.schemas import (
     DraftOutput,
     DraftResponse,
     FeedbackRequest,
+    KGEdge,
     KGPath,
     KGRetriever,
     RetrievedChunk,
@@ -42,6 +44,7 @@ from fingraph.schemas import (
 log = logging.getLogger(__name__)
 
 DB_CONNECT_TIMEOUT_S = 5
+_KG_TUPLE_LEN = 6
 
 _SELECT_DRAFT_BASE = """
 SELECT d.draft_id, d.analyst_id, c.stock_code, d.fiscal_year, d.quarter,
@@ -65,6 +68,9 @@ _FIND_DRAFT_AS_OF_SQL = (
     + "AND d.as_of <= %s ORDER BY d.as_of DESC, d.created_at DESC LIMIT 1"
 )
 
+_SELECT_DRAFT_RETRIEVAL_SQL = "SELECT retrieval, as_of FROM drafts WHERE draft_id = %s"
+_SELECT_CHUNK_TEXTS_SQL = "SELECT chunk_id, text FROM chunks WHERE chunk_id = ANY(%s)"
+
 _RESERVE_QUOTA_SQL = """
 INSERT INTO call_quota (day, count)
 VALUES (%s, 1)
@@ -75,11 +81,11 @@ RETURNING count
 """
 
 _SELECT_CHUNKS_SQL = """
-SELECT doc_id, source_type, doc_name, doc_date, corp_code, text, is_synthetic
+SELECT chunk_id, doc_id, source_type, doc_name, doc_date, corp_code, text, is_synthetic
 FROM chunks
 WHERE doc_date <= %s
   AND (corp_code = ANY(%s) OR corp_code IS NULL)
-ORDER BY doc_date DESC
+ORDER BY doc_date DESC, chunk_id
 LIMIT %s
 """
 
@@ -109,6 +115,67 @@ def _row_to_draft_response(row: dict[str, Any]) -> DraftResponse:
         verifier_report=verifier_report,
         latency_ms=row["latency_ms"],
     )
+
+
+def _fetch_chunk_texts(conn: Any, raw_chunks: list[dict[str, Any]]) -> dict[int, str]:
+    missing_ids = [
+        item["chunk_id"] for item in raw_chunks if isinstance(item.get("chunk_id"), int) and not item.get("text")
+    ]
+    if not missing_ids:
+        return {}
+    rows = conn.execute(_SELECT_CHUNK_TEXTS_SQL, (missing_ids,)).fetchall()
+    return {int(row[0]): str(row[1]) for row in rows}
+
+
+def _parse_kg_path(item: Any, draft_as_of: date) -> KGPath:
+    if isinstance(item, dict):
+        return KGPath.model_validate(item)
+    if isinstance(item, (list, tuple)) and len(item) == _KG_TUPLE_LEN:
+        s1, r1, t1, s2, r2, t2 = item
+        return KGPath(
+            edges=(
+                KGEdge(
+                    source=s1,
+                    relation=r1,
+                    target=t1,
+                    source_doc="",
+                    source_date=draft_as_of,
+                    evidence="",
+                    is_synthetic=False,
+                ),
+                KGEdge(
+                    source=s2,
+                    relation=r2,
+                    target=t2,
+                    source_doc="",
+                    source_date=draft_as_of,
+                    evidence="",
+                    is_synthetic=False,
+                ),
+            )
+        )
+    raise ValueError("지원하지 않는 kg_paths 형식")
+
+
+def _parse_retrieval_evidence(conn: Any, retrieval: dict[str, Any] | None, draft_as_of: date) -> DraftEvidence:
+    """drafts.retrieval JSONB(nodes._retrieval_record 형식)를 RetrievedChunk·KGPath로 복원한다."""
+    if not retrieval:
+        return DraftEvidence()
+
+    raw_chunks = [item for item in (retrieval.get("chunks") or []) if isinstance(item, dict)]
+    text_by_id = _fetch_chunk_texts(conn, raw_chunks)
+    chunks = tuple(
+        RetrievedChunk.model_validate(
+            {
+                **item,
+                "text": item.get("text") or text_by_id.get(item.get("chunk_id"), ""),
+            }
+        )
+        for item in raw_chunks
+    )
+    raw_paths = retrieval.get("kg_paths") or []
+    kg_paths = tuple(_parse_kg_path(item, draft_as_of) for item in raw_paths)
+    return DraftEvidence(chunks=chunks, kg_paths=kg_paths)
 
 
 def _make_db_chunk_retriever(conn: psycopg.Connection) -> ChunkRetriever:
@@ -150,10 +217,6 @@ class PipelineDraftService:
         self._run_draft = run_draft_fn
         self._chunk_retriever_factory = chunk_retriever_factory or _make_db_chunk_retriever
         self._kg_retriever = kg_retriever
-        self._lock = threading.Lock()
-        # 주의: 근거(RetrievedChunk, KGPath) 인메모리 캐시는 서버를 재시작하면 사라진다.
-        # 영속화가 필요하면 docs/contract_requests.md의 DraftResponse·drafts 테이블 확장 반영 후 DB로 전환한다.
-        self._evidence_cache: dict[UUID, DraftEvidence] = {}
 
     def _connect(self) -> Any:
         if self._connect_fn is not None:
@@ -255,13 +318,6 @@ class PipelineDraftService:
             raise DraftGenerationError("요청한 종목·분기·기준일 조건으로 초안을 생성할 수 없습니다.") from e
 
         draft_id = UUID(str(state["draft_id"]))
-        evidence = DraftEvidence(
-            chunks=tuple(state.get("chunks", ())),
-            kg_paths=tuple(state.get("kg_paths", ())),
-        )
-        with self._lock:
-            self._evidence_cache[draft_id] = evidence
-
         elapsed_ms = round((time.perf_counter() - started) * 1000)
         return DraftResponse(
             draft_id=draft_id,
@@ -280,13 +336,19 @@ class PipelineDraftService:
         )
 
     def get_evidence(self, draft_id: UUID) -> DraftEvidence | None:
-        with self._lock:
-            cached = self._evidence_cache.get(draft_id)
-        if cached is not None:
-            return cached
-        if self.get_draft(draft_id) is None:
-            return None
-        return DraftEvidence()
+        try:
+            with self._connect() as conn:
+                row = conn.execute(_SELECT_DRAFT_RETRIEVAL_SQL, (draft_id,)).fetchone()
+                if row is None:
+                    return None
+                retrieval, draft_as_of = row[0], row[1]
+                return _parse_retrieval_evidence(conn, retrieval, draft_as_of)
+        except psycopg.Error as e:
+            log.warning("근거 조회 중 DB 오류: %s", type(e).__name__)
+            raise ServiceUnavailableError("데이터베이스 연결에 실패했습니다.") from e
+        except (ValidationError, ValueError) as e:
+            log.warning("drafts.retrieval 파싱 실패: %s", type(e).__name__)
+            raise ServiceUnavailableError("저장된 근거 데이터를 해석할 수 없습니다.") from e
 
     def record_feedback(self, req: FeedbackRequest) -> FeedbackRecord:
         try:

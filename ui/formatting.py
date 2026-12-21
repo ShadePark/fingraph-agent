@@ -102,7 +102,7 @@ def format_chunk_card_html(chunk: RetrievedChunk) -> str:
     title = html.escape(chunk.doc_name or chunk.doc_id)
     doc_id = html.escape(chunk.doc_id)
     doc_date = html.escape(chunk.doc_date.isoformat())
-    body = html.escape(chunk.text)
+    body = html.escape(chunk.text) if chunk.text else '<span style="color:#6b7280;">(본문 미기재)</span>'
     syn_badge = _synthetic_badge_html() if chunk.is_synthetic else ""
     return (
         '<div class="evidence-chunk-card" '
@@ -122,23 +122,34 @@ def format_kg_path_html(path: KGPath) -> str:
     """KGPath 2-hop 경로 1건을 HTML 카드 문자열로 정리한다."""
     edge_a, edge_b = path.edges
     syn_badge = _synthetic_badge_html() if (edge_a.is_synthetic or edge_b.is_synthetic) else ""
-    chain = (
-        f"{html.escape(edge_a.source)} ─[{html.escape(edge_a.relation)}]→ "
-        f"{html.escape(edge_a.target)} ─[{html.escape(edge_b.relation)}]→ "
-        f"{html.escape(edge_b.target)}"
-    )
-    ev_a = html.escape(edge_a.evidence)
-    ev_b = html.escape(edge_b.evidence)
-    meta_a = f"{html.escape(edge_a.source_doc)} ({html.escape(edge_a.source_date.isoformat())})"
-    meta_b = f"{html.escape(edge_b.source_doc)} ({html.escape(edge_b.source_date.isoformat())})"
+    if edge_a.target == edge_b.source:
+        chain = (
+            f"{html.escape(edge_a.source)} ─[{html.escape(edge_a.relation)}]→ "
+            f"{html.escape(edge_a.target)} ─[{html.escape(edge_b.relation)}]→ "
+            f"{html.escape(edge_b.target)}"
+        )
+    else:
+        chain = (
+            f"{html.escape(edge_a.source)} ─[{html.escape(edge_a.relation)}]→ {html.escape(edge_a.target)} / "
+            f"{html.escape(edge_b.source)} ─[{html.escape(edge_b.relation)}]→ {html.escape(edge_b.target)}"
+        )
+
+    detail_parts: list[str] = []
+    for hop, edge in ((1, edge_a), (2, edge_b)):
+        if edge.evidence or edge.source_doc:
+            ev = html.escape(edge.evidence or "미기재")
+            meta_text = f"{edge.source_doc} ({edge.source_date.isoformat()})" if edge.source_doc else ""
+            meta_html = (
+                f' <span style="color:#6b7280;font-size:0.85em;">[{html.escape(meta_text)}]</span>' if meta_text else ""
+            )
+            detail_parts.append(f'<div style="font-size:0.9em;margin-top:4px;">{hop}-hop 근거: {ev}{meta_html}</div>')
+
+    details_html = "".join(detail_parts)
     return (
         '<div class="evidence-kg-card" '
         'style="border:1px solid #e5e7eb;border-radius:8px;padding:10px 12px;margin-bottom:8px;">'
-        f'<div style="font-weight:600;margin-bottom:6px;">{chain}{syn_badge}</div>'
-        f'<div style="font-size:0.9em;margin-bottom:4px;">1-hop 근거: {ev_a} '
-        f'<span style="color:#6b7280;font-size:0.85em;">[{meta_a}]</span></div>'
-        f'<div style="font-size:0.9em;">2-hop 근거: {ev_b} '
-        f'<span style="color:#6b7280;font-size:0.85em;">[{meta_b}]</span></div>'
+        f'<div style="font-weight:600;">{chain}{syn_badge}</div>'
+        f"{details_html}"
         "</div>"
     )
 

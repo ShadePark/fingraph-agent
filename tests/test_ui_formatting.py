@@ -150,6 +150,7 @@ def test_build_quarter_options_derives_recent_quarters_dynamically():
 
 def test_format_chunk_card_and_kg_path_include_virtual_badge_and_escape_html():
     chunk = RetrievedChunk(
+        chunk_id=1,
         doc_id="SYN_memo_01.md",
         source_type="memo",
         doc_name="<b>탐방 메모</b>",
@@ -158,7 +159,9 @@ def test_format_chunk_card_and_kg_path_include_virtual_badge_and_escape_html():
         text="수요 확대 <script>x</script>",
         is_synthetic=True,
     )
-    dart_chunk = chunk.model_copy(update={"doc_id": "20261028800036", "source_type": "dart", "is_synthetic": False})
+    dart_chunk = chunk.model_copy(
+        update={"chunk_id": 2, "doc_id": "20261028800036", "source_type": "dart", "is_synthetic": False}
+    )
     path = KGPath(
         edges=(
             KGEdge(
@@ -181,10 +184,33 @@ def test_format_chunk_card_and_kg_path_include_virtual_badge_and_escape_html():
             ),
         )
     )
+    compact_path = KGPath(
+        edges=(
+            KGEdge(
+                source="EXT:SUPPLIER",
+                relation="SUPPLIES_TO",
+                target="KR:000660",
+                source_doc="",
+                source_date=date(2026, 10, 28),
+                evidence="",
+                is_synthetic=False,
+            ),
+            KGEdge(
+                source="EXT:SUPPLIER",
+                relation="AFFECTS",
+                target="KR:042700",
+                source_doc="",
+                source_date=date(2026, 10, 28),
+                evidence="",
+                is_synthetic=False,
+            ),
+        )
+    )
 
     syn_html = format_chunk_card_html(chunk)
     dart_html = format_chunk_card_html(dart_chunk)
     kg_html = format_kg_path_html(path)
+    compact_kg_html = format_kg_path_html(compact_path)
 
     assert "synthetic-badge" in syn_html
     assert "<script>" not in syn_html
@@ -192,6 +218,8 @@ def test_format_chunk_card_and_kg_path_include_virtual_badge_and_escape_html():
     assert "synthetic-badge" not in dart_html
     assert "KR:000660 ─[SUPPLIES_TO]→ EXT:CUST_A ─[AFFECTS]→ KR:042700" in kg_html
     assert "synthetic-badge" in kg_html
+    assert "EXT:SUPPLIER ─[SUPPLIES_TO]→ KR:000660 / EXT:SUPPLIER ─[AFFECTS]→ KR:042700" in compact_kg_html
+    assert "1-hop 근거" not in compact_kg_html
 
 
 def test_api_client_uses_live_timeout_and_access_code_header(monkeypatch):
@@ -227,6 +255,7 @@ def test_api_client_get_evidence_parses_empty_and_populated_responses(monkeypatc
     payload = {
         "chunks": [
             {
+                "chunk_id": 7,
                 "doc_id": "SYN_memo.md",
                 "source_type": "memo",
                 "doc_name": "메모",

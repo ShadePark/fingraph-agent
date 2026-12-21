@@ -1,6 +1,7 @@
 """실제 LangGraph 파이프라인 연동 서비스(PipelineDraftService) 단위 테스트.
 
 LLM은 mock(FakeLLM)으로 대체하고, 실제 Bedrock·DB 네트워크 호출 없이 동작을 검증한다.
+근거 조회는 인메모리 캐시 대신 DB drafts.retrieval 컬럼(+ chunks 원문)에서 직접 읽는다.
 """
 
 from datetime import UTC, date, datetime
@@ -32,6 +33,7 @@ SAMPLE_DRAFT_ID = "11111111-1111-4111-8111-111111111111"
 UNKNOWN_DRAFT_ID = "00000000-0000-4000-8000-000000009999"
 
 SAMPLE_CHUNK = RetrievedChunk(
+    chunk_id=101,
     doc_id="SYN_memo_2026Q3.md",
     source_type="memo",
     doc_name="가상 탐방 메모",
@@ -62,6 +64,21 @@ SAMPLE_KG_PATH = KGPath(
         ),
     )
 )
+SAMPLE_RETRIEVAL_JSON: dict[str, Any] = {
+    "query": "실적 배경과 HBM 동인",
+    "filings": ["20261028800036"],
+    "chunks": [SAMPLE_CHUNK.model_dump(mode="json", exclude={"text"})],
+    "kg_paths": [
+        [
+            "KR:000660",
+            "SUPPLIES_TO",
+            "EXT:GPU_CUSTOMER",
+            "EXT:GPU_CUSTOMER",
+            "AFFECTS",
+            "KR:042700",
+        ]
+    ],
+}
 SAMPLE_OUTPUT = DraftOutput(
     signal="3Q26P 영업이익은 83,334십억원으로 QoQ 37.6% 늘었다.",
     key="HBM 수요 확대가 수익성을 견인했다.",
@@ -107,18 +124,20 @@ class _FakeResult:
 
 
 class FakeConn:
-    """SQL 파라미터 바인딩과 call_quota·drafts·feedback_logs 쿼리를 흉내 내는 가짜 연결."""
+    """SQL 파라미터 바인딩과 call_quota·drafts·chunks·feedback_logs 쿼리를 흉내 내는 가짜 연결."""
 
     def __init__(
         self,
         *,
         quota_remaining: int = 20,
         draft_rows: list[dict[str, Any]] | None = None,
+        chunk_texts: dict[int, str] | None = None,
     ) -> None:
         self.quota_remaining = quota_remaining
         self.quota_calls: list[tuple[Any, ...]] = []
         self.executed: list[tuple[str, tuple[Any, ...]]] = []
         self.draft_rows = draft_rows if draft_rows is not None else []
+        self.chunk_texts = chunk_texts if chunk_texts is not None else {}
         self.feedback_inserts: list[tuple[Any, ...]] = []
         self.committed = 0
 
@@ -142,6 +161,18 @@ class FakeConn:
                 return _FakeResult(one=None)
             self.quota_remaining -= 1
             return _FakeResult(one=(20 - self.quota_remaining,))
+
+        if "SELECT retrieval, as_of FROM drafts" in sql:
+            target = str(params[0])
+            for row in self.draft_rows:
+                if str(row["draft_id"]) == target:
+                    return _FakeResult(one=(row.get("retrieval"), row["as_of"]))
+            return _FakeResult(one=None)
+
+        if "SELECT chunk_id, text FROM chunks" in sql:
+            ids = params[0]
+            matched = [(cid, self.chunk_texts[cid]) for cid in ids if cid in self.chunk_texts]
+            return _FakeResult(many=matched)
 
         if "SELECT model_id, prompt_version FROM drafts" in sql:
             target = str(params[0])
@@ -181,7 +212,7 @@ class FakeConn:
         return _FakeResult()
 
 
-def _sample_db_row() -> dict[str, Any]:
+def _sample_db_row(retrieval: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "draft_id": UUID(SAMPLE_DRAFT_ID),
         "analyst_id": "memory",
@@ -195,6 +226,7 @@ def _sample_db_row() -> dict[str, Any]:
         "output_json": SAMPLE_OUTPUT.model_dump(),
         "output_md": SAMPLE_MD,
         "verifier_report": SAMPLE_REPORT.model_dump(),
+        "retrieval": retrieval,
         "latency_ms": 120,
     }
 
@@ -229,6 +261,7 @@ def test_default_mode_selects_pipeline_service_and_use_mock_true_selects_mock(mo
     assert is_use_mock() is False
     with TestClient(main.app):
         assert isinstance(main.app.state.draft_service, PipelineDraftService)
+        assert not hasattr(main.app.state.draft_service, "_evidence_cache")
 
     monkeypatch.setenv("USE_MOCK", "true")
     assert is_use_mock() is True
@@ -236,13 +269,15 @@ def test_default_mode_selects_pipeline_service_and_use_mock_true_selects_mock(mo
         assert isinstance(main.app.state.draft_service, MockDraftService)
 
 
-def test_pipeline_live_runs_langgraph_with_mock_llm_and_serves_evidence(monkeypatch):
+def test_pipeline_live_runs_langgraph_and_reads_evidence_from_drafts_retrieval(monkeypatch):
     monkeypatch.setenv(router.ACCESS_CODE_ENV, "demo-pass")
-    conn = FakeConn(quota_remaining=5)
+    conn = FakeConn(quota_remaining=5, chunk_texts={101: SAMPLE_CHUNK.text})
     invoked: list[tuple[Any, ...]] = []
 
     def fake_run_draft(deps, analyst_id, stock_code, fy, q, as_of=None):
         invoked.append((analyst_id, stock_code, fy, q, as_of, isinstance(deps.llm, FakeLLM)))
+        # 실제 save 노드가 drafts.retrieval에 저장하는 동작을 시뮬레이션한다
+        conn.draft_rows.append(_sample_db_row(retrieval=SAMPLE_RETRIEVAL_JSON))
         return {
             "draft_id": SAMPLE_DRAFT_ID,
             "model_id": "fake-llm",
@@ -284,10 +319,40 @@ def test_pipeline_live_runs_langgraph_with_mock_llm_and_serves_evidence(monkeypa
     assert ev_resp.status_code == 200
     ev = ev_resp.json()
     assert len(ev["chunks"]) == 1
+    assert ev["chunks"][0]["chunk_id"] == 101
     assert ev["chunks"][0]["doc_id"] == "SYN_memo_2026Q3.md"
+    assert ev["chunks"][0]["text"] == SAMPLE_CHUNK.text
     assert ev["chunks"][0]["is_synthetic"] is True
     assert len(ev["kg_paths"]) == 1
+    assert ev["kg_paths"][0]["edges"][0]["source"] == "KR:000660"
     assert ev["kg_paths"][0]["edges"][0]["relation"] == "SUPPLIES_TO"
+    assert ev["kg_paths"][0]["edges"][1]["target"] == "KR:042700"
+
+
+def test_pipeline_evidence_survives_restart_by_reading_db_retrieval_directly(monkeypatch):
+    # 새로운 PipelineDraftService 인스턴스(재시작 상황)에서도 DB drafts.retrieval에서 바로 복원한다
+    conn = FakeConn(
+        draft_rows=[_sample_db_row(retrieval=SAMPLE_RETRIEVAL_JSON)],
+        chunk_texts={101: SAMPLE_CHUNK.text},
+    )
+    service = PipelineDraftService(
+        db_params={},
+        config=load_app_config(),
+        analysts=load_analysts(),
+        connect_fn=lambda: conn,
+        llm_factory=lambda cfg: FakeLLM(),
+    )
+    client = _make_client_with_service(monkeypatch, service)
+    try:
+        ev_resp = client.get(f"/drafts/{SAMPLE_DRAFT_ID}/evidence")
+    finally:
+        client.__exit__(None, None, None)
+
+    assert ev_resp.status_code == 200
+    ev = ev_resp.json()
+    assert ev["chunks"][0]["chunk_id"] == 101
+    assert ev["chunks"][0]["text"] == SAMPLE_CHUNK.text
+    assert len(ev["kg_paths"]) == 1
 
 
 def test_pipeline_live_enforces_access_code_and_daily_cap_without_calling_llm(monkeypatch):
@@ -368,8 +433,8 @@ def test_pipeline_cached_respects_as_of_filter(monkeypatch):
     assert exact.json()["draft_id"] == SAMPLE_DRAFT_ID
 
 
-def test_pipeline_feedback_and_uncached_evidence_behavior(monkeypatch):
-    conn = FakeConn(draft_rows=[_sample_db_row()])
+def test_pipeline_feedback_and_null_retrieval_evidence_behavior(monkeypatch):
+    conn = FakeConn(draft_rows=[_sample_db_row(retrieval=None)])
     service = PipelineDraftService(
         db_params={},
         config=load_app_config(),
@@ -384,7 +449,7 @@ def test_pipeline_feedback_and_uncached_evidence_behavior(monkeypatch):
             json={"draft_id": SAMPLE_DRAFT_ID, "is_approved": True, "analyst_edit": "확인 완료"},
         )
         fb_missing = client.post("/feedback", json={"draft_id": UNKNOWN_DRAFT_ID, "is_approved": True})
-        ev_uncached = client.get(f"/drafts/{SAMPLE_DRAFT_ID}/evidence")
+        ev_null = client.get(f"/drafts/{SAMPLE_DRAFT_ID}/evidence")
         ev_missing = client.get(f"/drafts/{UNKNOWN_DRAFT_ID}/evidence")
     finally:
         client.__exit__(None, None, None)
@@ -393,12 +458,12 @@ def test_pipeline_feedback_and_uncached_evidence_behavior(monkeypatch):
     assert fb.json()["model_id"] == "fake-llm"
     assert fb.json()["prompt_version"] == "draft_v1"
     assert fb_missing.status_code == 404
-    assert ev_uncached.status_code == 200
-    assert ev_uncached.json() == {"chunks": [], "kg_paths": []}
+    assert ev_null.status_code == 200
+    assert ev_null.json() == {"chunks": [], "kg_paths": []}
     assert ev_missing.status_code == 404
 
 
-def test_pipeline_live_maps_llm_and_value_errors_without_leaking_details(monkeypatch):
+def test_pipeline_live_maps_llm_error_without_leaking_details(monkeypatch):
     monkeypatch.setenv(router.ACCESS_CODE_ENV, "demo-pass")
     conn = FakeConn(quota_remaining=5)
 

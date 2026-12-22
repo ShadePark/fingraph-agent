@@ -6,7 +6,7 @@ OpenDART 공개 공시·재무와 지식그래프(Neo4j)·벡터 검색(pgvector
 
 *저장된 초안을 보여주는 화면입니다(실시간 생성 장면이 아닙니다). 삼성전자 2Q26 · 종목·분기 선택 → 실적표, 10초.*
 
-- **1분 시연 영상:** ▶ *(링크 등록 예정 · 저장된 초안을 보여주는 화면: 실적표 → Verifier 재생성 기록 → KG 2-hop·가상 배지 → 문장별 근거·DART 원문 링크 → 검수 피드백 저장 · 시나리오: [`docs/demo_script.md`](docs/demo_script.md))*
+- **1분 시연 영상:** ▶ [https://youtu.be/hs_YuPUOzaE](https://youtu.be/hs_YuPUOzaE) *(저장된 초안을 보여주는 화면: 실적표 → Verifier 재생성 기록 → KG 2-hop·가상 배지 → 문장별 근거·DART 원문 링크 → 검수 피드백 저장 · 시나리오: [`docs/demo_script.md`](docs/demo_script.md))*
 - **라이브 데모 URL:** *(EC2 배포 후 등록 예정 · 배포 가이드: [`docs/deploy.md`](docs/deploy.md))*
 
 ---

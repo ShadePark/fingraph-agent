@@ -111,10 +111,14 @@ def test_mock_ui_marks_table_and_summary_without_changing_fixture(sample, monkey
     assert "추정치·투자의견 미포함" not in draft.output_md
     assert "가상 추정치" in draft.output_md and "2026-10-21" in draft.output_md
     with patch.object(app, "st") as st:
+        # 실적표 아래 TSV·CSV 버튼이 st.columns(2)를 풀어 쓰므로 열 개수만큼 돌려준다.
+        st.columns.side_effect = lambda n: [MagicMock() for _ in range(n)]
         app._render_draft_section(draft)
         assert any(SUMMARY in c.args[0] for c in st.markdown.call_args_list)
+        st.markdown.reset_mock()
         app._render_financial_table(draft)
-        table = st.markdown.call_args.args[0]
+        # 실적표 뒤에 DART 원문 링크 줄이 붙으므로 첫 markdown 호출이 실적표다.
+        table = st.markdown.call_args_list[0].args[0]
     assert "가상 추정치" in table
     assert [line.split("|")[-2].strip() for line in table.splitlines() if line.startswith("|")] == [
         "추정치 대비(%)",

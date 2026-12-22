@@ -1,6 +1,6 @@
 """FinGraph-Agent Streamlit 화면.
 
-구성 순서: 종목 선택(실시간 생성 포함) → 리포트 초안 → 실적표 → Verifier 결과 → 근거 패널.
+구성 순서: 종목 선택 → 메타 배지 → 리포트 초안 → 실적표(TSV/CSV) → Verifier 결과 → 근거 패널 → 검수·복사.
 FastAPI를 HTTP로만 호출하며, 서버가 꺼져 있으면 오류 안내를 보여준다.
 """
 
@@ -22,12 +22,21 @@ from ui.formatting import (
     MAX_ANALYST_EDIT_LENGTH,
     MAX_REGENERATIONS,
     build_quarter_options,
+    build_sentence_evidences,
+    dart_viewer_url,
+    extract_draft_metadata,
+    extract_rcept_nos,
     format_chunk_card_html,
     format_kg_path_html,
+    format_metadata_bar_html,
+    format_sentence_evidence_html,
     format_source_badges_html,
     format_text_html,
     format_verifier_badge,
+    resolve_review_copy_text,
     split_report_sections,
+    table_to_csv,
+    table_to_tsv,
 )
 
 ERROR_TYPES: tuple[str, ...] = ("수치오류", "출처누락", "인과비약", "기타")
@@ -148,6 +157,20 @@ def _render_live_controls(
     return resolve_active_live_draft(st.session_state, selection_key)
 
 
+def _fetch_evidence(client: FinGraphApiClient, draft: DraftResponse) -> tuple[DraftEvidence, str | None]:
+    try:
+        return client.get_evidence(draft.draft_id), None
+    except ApiConnectionError as e:
+        return DraftEvidence(), str(e)
+    except ApiResponseError as e:
+        return DraftEvidence(), f"근거 정보를 불러오지 못했습니다 ({e.status_code}): {e.detail}"
+
+
+def _render_metadata_bar(draft: DraftResponse, evidence: DraftEvidence) -> None:
+    meta = extract_draft_metadata(draft, evidence.chunks, evidence.kg_paths)
+    st.markdown(format_metadata_bar_html(meta), unsafe_allow_html=True)
+
+
 def _render_draft_section(draft: DraftResponse) -> None:
     sections = split_report_sections(draft.output_md)
 
@@ -184,10 +207,35 @@ def _render_draft_section(draft: DraftResponse) -> None:
 def _render_financial_table(draft: DraftResponse) -> None:
     sections = split_report_sections(draft.output_md)
     st.subheader("3. 실적표")
-    if sections.table_md:
-        st.markdown(sections.table_md)
-    else:
+    if not sections.table_md:
         st.info("실적표 데이터가 없습니다.")
+        return
+
+    st.markdown(sections.table_md)
+
+    rcept_nos = extract_rcept_nos(sections.table_md)
+    if rcept_nos:
+        links = " · ".join(
+            f"[DART 원문 ({rcept})]({url})" for rcept in rcept_nos if (url := dart_viewer_url(rcept)) is not None
+        )
+        if links:
+            st.markdown(f"공시 원문 바로가기: {links}")
+
+    tsv_text = table_to_tsv(sections.table_md)
+    csv_text = table_to_csv(sections.table_md)
+    col_tsv, col_csv = st.columns(2)
+    with col_tsv:
+        with st.expander("엑셀 복사 (TSV)"):
+            st.caption("우측 상단 복사 아이콘을 눌러 Excel에 바로 붙여넣기(Ctrl+V)할 수 있습니다.")
+            st.code(tsv_text, language=None)
+    with col_csv:
+        st.download_button(
+            "실적표 CSV 다운로드",
+            data=csv_text.encode("utf-8"),
+            file_name=f"{draft.stock_code}_{draft.q}Q{draft.fy % 100:02d}_table.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
 
 
 def _render_verifier_section(draft: DraftResponse) -> None:
@@ -210,23 +258,27 @@ def _render_verifier_section(draft: DraftResponse) -> None:
             st.warning("검증 경고가 발생했습니다.")
 
 
-def _render_evidence_panel(client: FinGraphApiClient, draft: DraftResponse) -> None:
+def _render_evidence_panel(draft: DraftResponse, evidence: DraftEvidence, evidence_error: str | None) -> None:
     st.subheader("5. 근거 패널")
-    try:
-        evidence = client.get_evidence(draft.draft_id)
-    except ApiConnectionError as e:
-        st.error(str(e))
-        return
-    except ApiResponseError as e:
-        st.info(f"근거 정보를 불러오지 못했습니다 ({e.status_code}): {e.detail}")
-        evidence = DraftEvidence()
+    if evidence_error:
+        st.info(evidence_error)
 
-    tab_chunks, tab_kg = st.tabs(
+    sentence_items = build_sentence_evidences(draft, evidence.chunks, evidence.kg_paths)
+    tab_sentences, tab_chunks, tab_kg = st.tabs(
         [
+            f"문장별 근거 ({len(sentence_items)})",
             f"검색 청크 ({len(evidence.chunks)})",
             f"KG 2-hop 경로 ({len(evidence.kg_paths)})",
         ]
     )
+
+    with tab_sentences:
+        st.caption(
+            "배지에 마우스를 올리면 기준 설명이 표시됩니다. "
+            "'출처 있음'은 출처 ID 확인을 뜻하며 문장 내용의 정확성을 보장하지 않습니다."
+        )
+        for item in sentence_items:
+            st.markdown(format_sentence_evidence_html(item), unsafe_allow_html=True)
 
     with tab_chunks:
         if not evidence.chunks:
@@ -244,35 +296,57 @@ def _render_evidence_panel(client: FinGraphApiClient, draft: DraftResponse) -> N
 
 
 def _render_feedback_form(client: FinGraphApiClient, draft: DraftResponse) -> None:
-    with st.expander("검수 및 피드백 기록"):
-        with st.form(key=f"feedback_form_{draft.draft_id}"):
-            is_approved = st.checkbox("초안 승인", value=True)
-            selected_error = st.selectbox("오류 유형 (선택)", options=["없음", *ERROR_TYPES])
-            analyst_edit = st.text_area(
-                "애널리스트 수정 메모 (선택)",
-                placeholder="수정 의견을 입력하세요.",
-                max_chars=MAX_ANALYST_EDIT_LENGTH,
-            )
-            submitted = st.form_submit_button("피드백 저장")
+    st.subheader("6. 검수 · 수정본 복사 및 피드백")
+    col_approve, col_err = st.columns(2)
+    with col_approve:
+        is_approved = st.checkbox("초안 승인", value=True, key=f"approve_{draft.draft_id}")
+    with col_err:
+        selected_error = st.selectbox(
+            "오류 유형 (선택)",
+            options=["없음", *ERROR_TYPES],
+            key=f"error_type_{draft.draft_id}",
+        )
 
-        if submitted:
-            req = FeedbackRequest(
-                draft_id=draft.draft_id,
-                is_approved=is_approved,
-                error_type=None if selected_error == "없음" else selected_error,
-                analyst_edit=analyst_edit.strip() or None,
+    analyst_edit = st.text_area(
+        "검수 수정본 / 애널리스트 수정 메모 (선택)",
+        placeholder="수정본 코멘트를 입력하면 아래 복사 영역에 수정본이 반영됩니다. 비워 두면 생성 원문을 복사합니다.",
+        max_chars=MAX_ANALYST_EDIT_LENGTH,
+        key=f"analyst_edit_{draft.draft_id}",
+    )
+
+    copy_text, is_edited = resolve_review_copy_text(draft.output_md, analyst_edit)
+    copy_status = (
+        "복사 대상: 검수자 수정본"
+        if is_edited
+        else "복사 대상: 생성 원문 (위 입력칸에 수정본을 입력하면 수정본을 복사합니다)"
+    )
+    st.caption(copy_status)
+
+    col_copy_box, col_save = st.columns([3, 1])
+    with col_copy_box:
+        with st.expander("검수 수정본 코멘트 복사"):
+            st.code(copy_text, language="markdown")
+    with col_save:
+        submitted = st.button("피드백 저장", key=f"save_fb_{draft.draft_id}", use_container_width=True)
+
+    if submitted:
+        req = FeedbackRequest(
+            draft_id=draft.draft_id,
+            is_approved=is_approved,
+            error_type=None if selected_error == "없음" else selected_error,
+            analyst_edit=analyst_edit.strip() or None,
+        )
+        try:
+            saved = client.submit_feedback(req)
+        except ApiConnectionError as e:
+            st.error(str(e))
+        except ApiResponseError as e:
+            st.error(f"피드백 저장 실패: {e.detail}")
+        else:
+            st.success(
+                f"피드백이 저장되었습니다 (ID: {saved['id']}, "
+                f"모델: {saved['model_id']}, 프롬프트: {saved['prompt_version']})."
             )
-            try:
-                saved = client.submit_feedback(req)
-            except ApiConnectionError as e:
-                st.error(str(e))
-            except ApiResponseError as e:
-                st.error(f"피드백 저장 실패: {e.detail}")
-            else:
-                st.success(
-                    f"피드백이 저장되었습니다 (ID: {saved['id']}, "
-                    f"모델: {saved['model_id']}, 프롬프트: {saved['prompt_version']})."
-                )
 
 
 def main() -> None:
@@ -318,13 +392,15 @@ def main() -> None:
                 st.error(f"초안 조회 오류 ({e.status_code}): {e.detail}")
             st.stop()
 
+    evidence, evidence_error = _fetch_evidence(client, draft)
+    _render_metadata_bar(draft, evidence)
     _render_draft_section(draft)
     st.divider()
     _render_financial_table(draft)
     st.divider()
     _render_verifier_section(draft)
     st.divider()
-    _render_evidence_panel(client, draft)
+    _render_evidence_panel(draft, evidence, evidence_error)
     _render_feedback_form(client, draft)
 
 

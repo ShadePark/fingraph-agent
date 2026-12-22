@@ -85,13 +85,25 @@ PYTHONPATH="src;." python -m eval.report_table                         # 2×2 �
 - 출처 일치(`source_ok`) 판정 기준(2026-12-22 사용자 결정, 모든 조합 동일):
   - 같은 분기 실적을 담은 잠정실적 공시를 인용했고 원문 숫자가 표와 맞으면 인정한다(1).
   - LLM이 고른 출처가 하나도 없는 문항은 `해당 없음`으로 두고 분모에서 뺀 뒤 결과표에 개수를 따로 적는다(예: `12/15 (해당 없음 5)`). FinGraph는 Key 출처 ID와 맥락 출처 ID가 모두 없는 문항이다. 지금은 `draft_v2` 10문항(Q01·Q02·Q03·Q05·Q06·Q07·Q08·Q10·Q13·Q18)이 해당하고, 이 행은 CSV에 미리 채웠다. `draft_v1` 4조합에는 없다.
-  - AI 판정(2026-12-22, Codex): `eval/tags/ai_judge_codex.csv`(4조합 × 20문항, source_ok·2-hop 재판정·이유·근거 원문 구절·확신도), `ai_judge_codex_changes.csv`(재판정 1건: baseline_bedrock Q05 0 → 1), `ai_judge_codex_v2.csv`(draft_v2 20문항, 인용 유형 포함). 결과표의 출처 일치는 changes를 반영한 AI 판정 값이다. 사람 확인은 진행 전이며, 태깅 CSV(`eval/tags/{name}.csv`)의 `source_ok`는 사람 판정용으로 비워 둔다.
+  - AI 판정(2026-12-22, Codex): `eval/tags/ai_judge_codex.csv`(4조합 × 20문항, source_ok·2-hop 재판정·이유·근거 원문 구절·확신도), `ai_judge_codex_changes.csv`(재판정 1건: baseline_bedrock Q05 0 → 1), `ai_judge_codex_v2.csv`(draft_v2 20문항, 인용 유형 포함). 결과표의 출처 일치는 changes를 반영한 AI 판정 값이다. 사람 표본 확인 결과는 점수에 반영하지 않고, 태깅 CSV(`eval/tags/{name}.csv`)의 `source_ok`는 비워 둔다.
+  - 사람 표본 확인(`eval/tags/human_check.csv`, 1차·2차를 별도 행으로 기록): FinGraph + Claude(`draft_v1`) 5문항. 1차는 AI 판정을 보기 전, 2차는 AI의 이유를 본 뒤 판정했다.
+
+    | 문항 | AI source_ok (확신도) | 1차 | 2차 |
+    | --- | --- | --- | --- |
+    | Q01 | 0 (상) | 1 | 0 |
+    | Q03 | 0 (상) | 1 | 0 |
+    | Q07 | 0 (하) | 1 | 0 |
+    | Q12 | 0 (하) | 1 | 0 |
+    | Q13 | 0 (하) | 1 | 1 |
+
+    AI와 일치: 1차 0/5, 2차 4/5. Q13은 의견 차이로 남겼다(AI 이유: 감사 미완료 문구가 4Q24에만 있어 4Q25로 확대할 수 없음). Q13은 다른 AI의 의견도 들었다.
+  - 한계: 2차는 AI의 이유를 본 뒤의 판정이라 독립된 검증이 아니다. 표본 5건은 AI 확신도가 낮은 문항 위주(이 조합의 '하' 3건 전부 + '상' 2건)라 전체 판정 정확도를 뜻하지 않는다. `draft_v2`와 다른 조합은 사람 확인을 하지 않았다.
   - 한계: `draft_v2` 인용 검증 코드도 Codex가 만들었으므로 같은 AI가 검증 장치와 그 결과 판정을 함께 맡았다.
   - 판정용 시트: `PYTHONPATH="src;." python -m eval.review_sheet fingraph_bedrock ...` → `eval/tags/{name}_review.md`. 생성 문장, 인용 출처 원문, `draft_v2` 문장별 인용 구절, ID 없이 날짜·문서명·KG 관계로만 가리킨 출처 후보를 나란히 싣는다.
 
 ## 5.1 결과 (`draft_v1` 대표 표, 2026-12-21 측정)
 
-수치 정확도·2-hop 자동·Verifier는 `eval/report_table.py` 출력이다. 2-hop AI 재판정과 출처 일치는 `eval/tags/ai_judge_codex*.csv` 집계다(AI 판정, 사람 확인 진행 전).
+수치 정확도·2-hop 자동·Verifier는 `eval/report_table.py` 출력이다. 2-hop AI 재판정과 출처 일치는 `eval/tags/ai_judge_codex*.csv` 집계다(AI 판정, 사람 확인은 FinGraph + Claude 5문항 표본만, 위 5절).
 
 | 조합 (N=20) | 수치 정확도 | 2-hop 반영 (자동) | 2-hop 반영 (AI 재판정) | 출처 일치 (AI 판정) | Verifier 탐지/보정 |
 | --- | --- | --- | --- | --- | --- |

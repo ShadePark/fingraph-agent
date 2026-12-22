@@ -29,6 +29,8 @@ class DraftState(TypedDict, total=False):
     chunks: list[RetrievedChunk]
     # draft / verify (시도마다 하나씩 쌓인다)
     output: DraftOutput
+    quote_errors: list[VerifierError]
+    quotes: list[dict]  # draft_v2에서 마지막 시도에 통과한 문장별 근거
     attempt_errors: list[list[VerifierError]]
     model_id: str
     # render / save

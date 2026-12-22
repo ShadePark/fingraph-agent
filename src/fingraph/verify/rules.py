@@ -8,6 +8,7 @@ from fingraph.estimates import EstimateComparison
 from fingraph.metrics import ChangeKind, compare, opm, opm_change_pp
 from fingraph.schemas import DraftOutput, QuarterRow, VerifierError, VerifierReport
 from fingraph.verify.numbers import ExtractedNumber, Kind, extract_numbers, normalize
+from fingraph.verify.quotes import NO_CAUSE
 from fingraph.verify.whitelist import mask
 
 FIELDS = ("revenue", "op_income", "net_income_ctl")
@@ -39,6 +40,7 @@ class VerifyContext:
     known_ids: frozenset[str]  # 이번 실행에서 주입된 청크·공시의 doc_id (DB에 있는 것만)
     banned_terms: tuple[str, ...]  # analysts/*.yaml banned_terms
     comparison: EstimateComparison | None = None
+    allow_no_cause: bool = False
 
 
 def _texts(output: DraftOutput) -> list[tuple[str, str]]:
@@ -168,6 +170,8 @@ def _check_sources(output: DraftOutput, ctx: VerifyContext) -> list[VerifierErro
     errors: list[VerifierError] = []
     groups = [("key", output.key_source_ids)] + [("context", line.source_ids) for line in output.context]
     for field, ids in groups:
+        if field == "key" and ctx.allow_no_cause and output.key == NO_CAUSE and not ids:
+            continue
         if not ids:
             errors.append(VerifierError(rule="source", field=field, text="", detail="출처 ID 없음"))
         errors += [

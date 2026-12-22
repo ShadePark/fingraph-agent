@@ -23,6 +23,7 @@ from fingraph.llm.llm_client import LLMClient, LLMError
 from fingraph.render.report import SourceDoc, quarter_label, render_report, render_table
 from fingraph.schemas import ChunkRetriever, DraftOutput, KGPath, KGRetriever, RetrievedChunk
 from fingraph.verify.kg_relations import check_kg_relations
+from fingraph.verify.quotes import QuotedDraft, check_quotes
 from fingraph.verify.rules import VerifyContext, build_report, verify
 
 log = logging.getLogger(__name__)
@@ -164,9 +165,12 @@ def _fmt_paths(paths: list[KGPath], names: dict[str, str]) -> str:
     return "\n".join(lines) or "(없음)"
 
 
-def _fmt_chunks(chunks: list[RetrievedChunk]) -> str:
-    rows = [f"- {c.doc_id} | {c.doc_name or '-'}{' (가상)' if c.is_synthetic else ''} | {c.doc_date} | {c.text}"
-            for c in chunks]  # fmt: skip
+def _fmt_chunks(chunks: list[RetrievedChunk], *, with_ids: bool = False) -> str:
+    rows = []
+    for c in chunks:
+        ids = f"{c.doc_id} | {c.chunk_id}" if with_ids else c.doc_id
+        mark = " (가상)" if c.is_synthetic else ""
+        rows.append(f"- {ids} | {c.doc_name or '-'}{mark} | {c.doc_date} | {c.text}")
     return "\n".join(rows) or "(없음)"
 
 
@@ -191,26 +195,30 @@ def _prompts(state: DraftState, deps: Deps) -> tuple[str, str]:
         quarter_label=quarter_label(state["fy"], state["q"], _cur(state)), as_of=state["as_of"].isoformat(),
         table=render_table(state["rows"], state["fy"], state["q"]), filings=_fmt_filings(state["filings"]),
         kg_paths=_fmt_paths(state["kg_paths"], _kg_names(deps.conn, state["kg_paths"])),
-        chunks=_fmt_chunks(state["chunks"]), retry_errors=retry,
+        chunks=_fmt_chunks(state["chunks"], with_ids=deps.prompt_version == "draft_v2"), retry_errors=retry,
     )  # fmt: skip
     return system, user
 
 
 def draft(state: DraftState, deps: Deps) -> DraftState:
     system, user = _prompts(state, deps)
+    schema = QuotedDraft if deps.prompt_version == "draft_v2" else DraftOutput
     for attempt in range(SCHEMA_RETRIES + 1):
-        result = deps.llm.generate(
-            system, user, DraftOutput.model_json_schema(), temperature=0.0, max_tokens=MAX_TOKENS
-        )
+        result = deps.llm.generate(system, user, schema.model_json_schema(), temperature=0.0, max_tokens=MAX_TOKENS)
         try:
-            output = DraftOutput.model_validate(result.parsed_json)
+            output = schema.model_validate(result.parsed_json)
+            update: DraftState = {"model_id": result.model_id}
+            if isinstance(output, QuotedDraft):
+                output, errors, quotes = check_quotes(output, state["chunks"], _cur(state).rcept_no)
+                update.update(quote_errors=errors, quotes=quotes)
             if comparison := state.get("comparison"):
                 output = comparison.with_summary(output)
-            return {"output": output, "model_id": result.model_id}
+            update["output"] = output
+            return update
         except ValidationError as e:
-            log.warning("%s 출력이 DraftOutput 스키마와 다름 %d건 (시도 %d/%d)",
-                        result.model_id, e.error_count(), attempt + 1, SCHEMA_RETRIES + 1)  # fmt: skip
-    raise LLMError(f"{result.model_id} 출력이 DraftOutput 스키마와 {SCHEMA_RETRIES + 1}회 다름")
+            log.warning("%s 출력이 %s 스키마와 다름 %d건 (시도 %d/%d)",
+                        result.model_id, schema.__name__, e.error_count(), attempt + 1, SCHEMA_RETRIES + 1)  # fmt: skip
+    raise LLMError(f"{result.model_id} 출력이 {schema.__name__} 스키마와 {SCHEMA_RETRIES + 1}회 다름")
 
 
 def _known_ids(state: DraftState) -> frozenset[str]:
@@ -221,9 +229,11 @@ def verify_node(state: DraftState, deps: Deps) -> DraftState:
     ctx = VerifyContext(
         rows=state["rows"], fy=state["fy"], q=state["q"], chunk_texts=tuple(c.text for c in state["chunks"]),
         known_ids=_known_ids(state), banned_terms=state["profile"].banned_terms,
+        allow_no_cause=deps.prompt_version == "draft_v2",
         comparison=state.get("comparison"),
     )  # fmt: skip
     errors = verify(state["output"], ctx)
+    errors.extend(state.get("quote_errors", []))
     errors.extend(check_kg_relations(state["output"].step, f"KR:{state['stock_code']}", state["kg_paths"]))
     return {"attempt_errors": [*state["attempt_errors"], errors]}
 
@@ -258,12 +268,14 @@ def _retrieval_record(state: DraftState) -> dict[str, Any]:
     """평가(SPEC 9.3 출처 일치·2-hop 반영)와 근거 화면용으로 이번 실행에 주입한 자료를 남긴다.
 
     - chunks: 청크 메타데이터(본문은 chunks 테이블에서 chunk_id로 다시 읽는다)
+    - quotes: draft_v2의 최종 Key·맥락 문장과 인용 구절
     - kg_paths: [source, rel, target, source, rel, target, is_synthetic] (평가용. 마지막 값: 관계 중 가상 포함)
     - kg_evidence: 경로별 관계 2개 전체(근거 문장·출처 문서·날짜·가상 여부)
     """
     paths = state["kg_paths"]
     return {
         "query": state["query"],
+        **({"quotes": state["quotes"]} if "quotes" in state else {}),
         "filings": sorted(state["filings"]),
         "chunks": [c.model_dump(mode="json", exclude={"text"}) for c in state["chunks"]],
         "kg_paths": [[*(x for e in p.edges for x in (e.source, e.relation, e.target)),

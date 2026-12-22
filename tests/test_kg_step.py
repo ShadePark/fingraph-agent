@@ -133,7 +133,7 @@ def test_graph_checks_model_before_render_and_saves_full_evidence(path, monkeypa
     save = Mock(return_value="mock")
     monkeypatch.setattr(nodes, "insert_draft", save)
     llm = Mock()
-    raw = {"signal": "실적 발표.", "key": "공시.", "key_source_ids": [row.rcept_no], "step": BAD, "context": []}
+    raw = {"signal": "실적 발표.", "key": [], "step": BAD, "context": []}
     bad = Mock(parsed_json=raw, model_id="mock")
     good = Mock(parsed_json={**raw, "step": "수주 흐름 확인 필요."}, model_id="mock")
     llm.generate.side_effect = [bad, good] if corrected else [bad] * 3

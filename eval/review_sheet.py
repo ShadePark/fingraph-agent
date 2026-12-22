@@ -43,6 +43,8 @@ SCALES = [Decimal(10) ** k for k in range(1, 7)]
 PCT_TOL = Decimal("0.05")
 _SOURCE_ID = re.compile(r"\b\d{14}\b|\bSYN_[\w-]+\.md\b")
 _NUM = re.compile(r"^(-?\d+(?:\.\d+)?)(%p|%)?$")
+QUOTE_WINDOW = 200  # 판정 시트에 인용 구절과 함께 보일 청크 원문 앞뒤 글자 수
+MIN_NAME_CHARS = 4  # 이보다 짧은 문서명은 우연히 겹치기 쉬워 언급 후보로 보지 않는다
 
 CRITERIA = """\
 ## source_ok 판정 기준 (SPEC 9.3 "출처 일치")
@@ -59,12 +61,18 @@ CRITERIA = """\
 - **0**: 하나라도 어긋난다. 예: 없는 ID, 기준일 이후 문서, 원문에 없는 내용을 그 출처로 인용,
   실적표 출처 접수번호가 다름, 출처 줄이 비었거나 "미기재".
 - 일부 줄만 맞으면 0이다(수치 정확도처럼 문항 단위 전부 맞음 = 1).
-- Key가 "자료에서 확인되지 않음"이고 출처가 없으면 그 줄은 감점하지 않는다(프롬프트가 허용한 표현).
-  나머지 줄로 판정한다.
-- `해당 없음`은 쓰지 않는다. 80건 모두 출처를 1개 이상 인용했고, 결과표는 `해당 없음`이 섞인 칸을 "미측정"으로 둔다.
+- Key가 "자료에서 확인되지 않음"(draft_v1) 또는 "공시에서 원인 확인 불가"(draft_v2)이고 출처가 없으면
+  그 줄은 감점하지 않는다(프롬프트가 허용한 표현). 나머지 줄로 판정한다.
+- "ID 없이 언급된 출처"(날짜·문서명·KG 관계로만 가리킨 문서)도 2번 기준으로 함께 본다.
+  자동 후보라서 우연히 날짜만 겹친 문서가 섞일 수 있다. 문장이 그 문서를 가리키지 않으면 무시한다.
+- draft_v1 80건은 모두 출처를 1개 이상 인용해 `해당 없음`을 쓰지 않았다.
+  **결정 필요(draft_v2)**: Key가 원인 확인 불가이고 맥락이 없어 LLM이 고른 출처가 하나도 없는 문항은
+  실적표 "자료:" 줄(코드 작성)만 남는다. 이 문항을 1로 둘지 `해당 없음`으로 뺄지 정한다.
+  결과표는 `해당 없음`이 섞인 칸을 "미측정"으로 둔다.
 
 참고: FinGraph의 실적표와 그 "자료:" 줄은 코드가 SQL 값으로 그린다(3번은 구조상 항상 맞음).
-LLM이 고른 출처는 Key·맥락 줄이다.
+LLM이 고른 출처는 Key·맥락 줄이다. draft_v2의 Key·맥락은 문장마다 원문 인용 구절을 검증해
+통과한 문장만 남고, 그 구절을 "문장별 인용 구절"에 싣는다. draft_v2 Step은 KG 경로를 코드가 문장으로 바꾼다.
 Baseline은 실적표와 "자료:" 줄 전체를 LLM이 쓴다.
 """
 
@@ -131,11 +139,13 @@ def classify(md: str | None, gold: dict[str, Any]) -> list[tuple[str, str]]:
 # ---------- 원문 조회 (as_of 이하) ----------
 
 
-def _chunk_texts(conn: psycopg.Connection, chunk_ids: list[int], as_of: date) -> dict[int, str]:
+def _chunk_texts(
+    conn: psycopg.Connection, chunk_ids: list[int], as_of: date, limit: int | None = MAX_CHUNK_CHARS
+) -> dict[int, str]:
     rows = conn.execute(
         "SELECT chunk_id, text FROM chunks WHERE chunk_id = ANY(%s) AND doc_date <= %s", (chunk_ids, as_of)
     ).fetchall()
-    return {r[0]: _one_line(r[1])[:MAX_CHUNK_CHARS] for r in rows}
+    return {r[0]: _one_line(r[1])[:limit] for r in rows}
 
 
 def _lookup_docs(conn: psycopg.Connection, ids: list[str], as_of: date) -> dict[str, str]:
@@ -153,6 +163,22 @@ def _lookup_docs(conn: psycopg.Connection, ids: list[str], as_of: date) -> dict[
     ):
         found.setdefault(r[0], f"[청크 문서] {r[1]} ({r[2]})")
     return found
+
+
+def _doc_chunks(conn: psycopg.Connection, doc_id: str, as_of: date) -> list[tuple[int, str]]:
+    """모델에 청크로 주입되지 않은 문서(예: KG 관계의 메모)의 원문."""
+    rows = conn.execute(
+        "SELECT chunk_id, text FROM chunks WHERE doc_id = %s AND doc_date <= %s ORDER BY chunk_id", (doc_id, as_of)
+    ).fetchall()
+    return [(r[0], _one_line(r[1])[:MAX_CHUNK_CHARS]) for r in rows]
+
+
+def _filing_meta(conn: psycopg.Connection, ids: list[str], as_of: date) -> dict[str, tuple[str, date]]:
+    rows = conn.execute(
+        "SELECT rcept_no, report_nm, rcept_dt FROM disclosures WHERE rcept_no = ANY(%s) AND rcept_dt <= %s",
+        (ids, as_of),
+    ).fetchall()
+    return {r[0]: (r[1], r[2]) for r in rows}
 
 
 def _names(conn: psycopg.Connection) -> dict[str, str]:
@@ -188,6 +214,73 @@ def _sentences(rec: dict[str, Any]) -> list[str]:
     return body + ctx + [f"- **실적표 출처 줄(LLM):** {s}" for s in table_src]
 
 
+def _model_text(rec: dict[str, Any]) -> str:
+    """LLM이 쓴 문장. FinGraph 맥락 "자료:" 줄은 코드가 ID로 그리므로 JSON 문장만 본다."""
+    out = rec.get("output_json")
+    if out:
+        return "\n".join([out["signal"], out["key"], out["step"], *(c["text"] for c in out["context"])])
+    return rec["output_md"] or ""
+
+
+def _date_patterns(d: date) -> list[re.Pattern[str]]:
+    forms = [f"{d:%Y-%m-%d}", f"{d:%Y.%m.%d}", f"{d.year}년 {d.month}월 {d.day}일", f"{d.month}월 {d.day}일",
+             f"{d.month}/{d.day}"]  # fmt: skip
+    return [re.compile(rf"(?<!\d){re.escape(f)}(?!\d)") for f in forms]
+
+
+def _mentioned(rec: dict[str, Any], docs: dict[str, tuple[str, date]], label: Any) -> dict[str, str]:
+    """ID 없이 날짜·문서명·KG 관계로만 가리킨 문서 후보 {doc_id: 이유}."""
+    text = _model_text(rec)
+    compact = "".join(text.split())
+    found: dict[str, str] = {}
+    for sid, (name, d) in docs.items():
+        hit = next((m[0] for pat in _date_patterns(d) if (m := pat.search(text))), None)
+        if hit:
+            found[sid] = f"날짜 언급 '{hit}'"
+        elif name and len(name) >= MIN_NAME_CHARS and "".join(name.split()) in compact:
+            found[sid] = f"문서명 언급 '{name}'"
+    for p in rec["retrieval"].get("kg_evidence", []):
+        for e in p["edges"]:
+            a, b = label(e["source"]), label(e["target"])
+            if a in text and b in text:
+                found.setdefault(e["source_doc"], f"KG 관계 언급 ({a} –{e['relation']}→ {b}): {e['evidence']}")
+    return found
+
+
+def _doc_lines(sid: str, chunks: list[dict[str, Any]], texts: dict[int, str], filings: set[str],
+               other: str) -> list[str]:  # fmt: skip
+    hits = [c for c in chunks if c["doc_id"] == sid]
+    if hits:
+        return [f"- **{sid}** {c['doc_name']}{' (가상)' if c['is_synthetic'] else ''} {c['doc_date']} · "
+                f"chunk {c['chunk_id']}  \n  > {texts.get(c['chunk_id'], '원문 없음')}" for c in hits]  # fmt: skip
+    if sid in filings:
+        return [f"- **{sid}** [실적표 출처 공시] 본문 없음. 실적표 수치와 대조"]
+    return [f"- **{sid}** {other}"]
+
+
+def _around(body: str, quote: str) -> str:
+    """인용 구절 앞뒤 QUOTE_WINDOW자. 공백 차이로 위치를 못 찾으면 앞부분을 보인다."""
+    pos = body.find(quote)
+    if pos == -1:
+        return body[:MAX_CHUNK_CHARS] + " (인용 위치를 공백 그대로는 찾지 못함)"
+    start, end = max(0, pos - QUOTE_WINDOW), pos + len(quote) + QUOTE_WINDOW
+    return ("…" if start else "") + body[start:end] + ("…" if end < len(body) else "")
+
+
+def _quote_lines(rec: dict[str, Any], texts: dict[int, str]) -> list[str]:
+    quotes = rec["retrieval"].get("quotes")
+    if quotes is None:
+        return []
+    out = ["", "### 문장별 인용 구절 (draft_v2, 검증 통과 문장만 저장)"]
+    if not quotes:
+        return [*out, "- (없음) Key·맥락에 검증을 통과한 문장이 없다."]
+    for q in quotes:
+        around = _around(texts.get(q["chunk_id"], "원문 없음"), q["quote"])
+        out.append(f"- **{q['field']}** {q['doc_id']} · chunk {q['chunk_id']}  \n"
+                   f"  > 인용: {q['quote']}  \n  > 청크 원문(인용 앞뒤 {QUOTE_WINDOW}자): {around}")  # fmt: skip
+    return out
+
+
 def _section(qid: str, g: dict[str, Any], rec: dict[str, Any], tag: dict[str, str], conn: psycopg.Connection,
              names: dict[str, str]) -> str:  # fmt: skip
     as_of = date.fromisoformat(g["as_of"])
@@ -221,22 +314,33 @@ def _section(qid: str, g: dict[str, Any], rec: dict[str, Any], tag: dict[str, st
 
     out += ["", "### 생성 문장", *_sentences(rec), "", "### 인용 출처 원문 (모델이 본 텍스트, 600자)"]
     chunks = rec["retrieval"]["chunks"]
+    quotes = rec["retrieval"].get("quotes") or []
     texts = _chunk_texts(conn, [c["chunk_id"] for c in chunks], as_of)
     filings = set(rec["retrieval"].get("filings", []))
     cited = _cited(rec)
     missing = [i for i in cited if i not in filings and i not in {c["doc_id"] for c in chunks}]
     lookup = _lookup_docs(conn, missing, as_of) if missing else {}
     for sid in cited:
-        hits = [c for c in chunks if c["doc_id"] == sid]
-        if hits:
-            for c in hits:
-                mark = " (가상)" if c["is_synthetic"] else ""
-                out.append(f"- **{sid}** {c['doc_name']}{mark} {c['doc_date']} · chunk {c['chunk_id']}  \n"
-                           f"  > {texts.get(c['chunk_id'], '원문 없음')}")  # fmt: skip
-        elif sid in filings:
-            out.append(f"- **{sid}** [실적표 출처 공시] 본문 없음. 실적표 수치와 대조")
-        else:
-            out.append(f"- **{sid}** 모델에 주입되지 않은 ID · {lookup.get(sid, '기준일 이전 문서에서 찾지 못함')}")
+        out += _doc_lines(sid, chunks, texts, filings,
+                          f"모델에 주입되지 않은 ID · {lookup.get(sid, '기준일 이전 문서에서 찾지 못함')}")  # fmt: skip
+    out += _quote_lines(rec, _chunk_texts(conn, [q["chunk_id"] for q in quotes], as_of, None) if quotes else {})
+
+    docs = {c["doc_id"]: (c["doc_name"], date.fromisoformat(str(c["doc_date"]))) for c in chunks}
+    docs.update(_filing_meta(conn, sorted(filings), as_of))
+    plain = {f"KR:{code}": nm for code, nm in names.items()}
+    mentioned = {k: v for k, v in _mentioned(rec, docs, lambda cid: plain.get(cid, cid)).items() if k not in cited}
+    out += ["", "### ID 없이 언급된 출처 (날짜·문서명·KG 관계, 자동 후보)"]
+    if not mentioned:
+        out.append("- (없음)")
+    for sid, why in mentioned.items():
+        out.append(f"- 근거: {why}")
+        if any(c["doc_id"] == sid for c in chunks) or sid in filings:
+            out += _doc_lines(sid, chunks, texts, filings, "")
+            continue
+        body = _doc_chunks(conn, sid, as_of)
+        out += [f"- **{sid}** · chunk {cid}  \n  > {t}" for cid, t in body] or [
+            f"- **{sid}** 기준일 이전 문서에서 찾지 못함"
+        ]
     given = ", ".join(dict.fromkeys(c["doc_id"] for c in chunks))
     out += ["", f"모델에 준 청크 문서: {given}", "", "- [ ] source_ok = ___ (CSV에 입력)", "", "---", ""]
     return "\n".join(out)

@@ -58,7 +58,8 @@ class FeedbackRecord:
 class EvidenceQuote(BaseModel):
     """draft_v2가 Key·맥락 문장마다 인용해 검증을 통과한 원문 구절(drafts.retrieval.quotes 한 항목)."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    # 화면 표시용 선택 항목이라 저장 형식에 필드가 늘어도 초안을 열 수 있게 모르는 필드는 무시한다.
+    model_config = ConfigDict(frozen=True, extra="ignore")
 
     field: Literal["key", "context"]
     text: str  # 초안에 남은 문장

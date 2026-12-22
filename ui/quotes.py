@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from fingraph.schemas import DraftOutput, RetrievedChunk, VerifierReport
+from fingraph.verify.attempts import unique_match
 
 QUOTE_PROMPT = "draft_v2"  # 인용 구절을 저장하는 프롬프트 버전
 QUOTE_WINDOW = 160  # 강조한 구절 앞뒤로 보여 줄 원문 글자 수
@@ -124,11 +125,13 @@ def missing_quote_note(prompt_version: str, field: str) -> str | None:
     return "인용 구절 없음: 이 문장에 저장된 원문 인용 구절이 없습니다."
 
 
+UNKNOWN_SENTENCE = "(문장을 특정하지 못함)"
+
+
 def _sentence_with(text: str, needle: str) -> str:
-    for sentence in _SENTENCE_END.split(text):
-        if needle and needle in sentence:
-            return sentence.strip()
-    return text.strip()
+    sentences = [s.strip() for s in _SENTENCE_END.split(text) if s.strip()]
+    hit = unique_match(sentences, needle)
+    return sentences[hit] if hit is not None else UNKNOWN_SENTENCE
 
 
 def verifier_error_rows(report: VerifierReport | None, output: DraftOutput) -> tuple[ErrorRow, ...]:
@@ -143,8 +146,10 @@ def verifier_error_rows(report: VerifierReport | None, output: DraftOutput) -> t
             location = f"{FIELD_LABELS[removed[1]]} {removed[2]}번째 후보 문장"
             sentence = "(검증 실패로 삭제됨, 문장 본문은 저장하지 않음)"
         elif err.field == "context":
-            line = next((c.text for c in output.context if err.text in c.text), "")
-            location, sentence = FIELD_LABELS["context"], _sentence_with(line, err.text) if line else "(문장 없음)"
+            hit = unique_match([c.text for c in output.context], err.text)
+            line = output.context[hit].text if hit is not None else ""
+            location = FIELD_LABELS["context"]
+            sentence = _sentence_with(line, err.text) if line else UNKNOWN_SENTENCE
         else:
             location, sentence = FIELD_LABELS[err.field], _sentence_with(fields[err.field], err.text)
         rows.append(ErrorRow(RULE_LABELS.get(err.rule, err.rule), location, sentence, f"'{err.text}' — {err.detail}"))
@@ -204,7 +209,8 @@ def attempt_rows(report: VerifierReport | None, final_output: DraftOutput) -> tu
             kept = rec.sentence and rec.sentence in _field_text(final_output, rec.field)
             final = rec.sentence if kept else None
             note = "마지막 시도에 남은 오류(경고로 표시됨)" + ("" if kept else " · 최종 초안에서 같은 문장을 찾지 못함")
-        elif rec.field != "context" and rec.sentences_in_field == 1:
+        elif rec.field in ("signal", "key") and rec.sentences_in_field == 1:
+            # Step은 렌더링(draft_v2의 KG 조립)으로 통째로 바뀔 수 있어 한 문장끼리여도 짝짓지 않는다.
             finals = _final_sentences(final_output, rec.field)
             if len(finals) == 1:
                 final, note = finals[0], ""

@@ -16,6 +16,20 @@ def _sentences(text: str) -> list[str]:
     return [s.strip() for s in _SENTENCE_END.split(text) if s.strip()]
 
 
+def unique_match(candidates: list[str], needle: str) -> int | None:
+    """needle이 정확히 한 후보에만 있을 때 그 위치. 숫자는 앞뒤 숫자와 붙지 않게 본다("5%"가 "15%"에 걸리지 않게).
+
+    둘 이상에 있거나 없으면 None으로 두고 추측하지 않는다.
+    """
+    if not needle:
+        return None
+    left = r"(?<![\d.,])" if needle[0].isdigit() else ""
+    right = r"(?![\d])" if needle[-1].isdigit() else ""
+    pattern = re.compile(left + re.escape(needle) + right)
+    hits = [i for i, text in enumerate(candidates) if pattern.search(text)]
+    return hits[0] if len(hits) == 1 else None
+
+
 def _is_removed(err: VerifierError) -> re.Match[str] | None:
     return _CANDIDATE.fullmatch(err.text) if err.rule == "source" else None
 
@@ -28,7 +42,8 @@ def removed_lines(draft: QuotedDraft, errors: list[VerifierError], attempt: int)
         m = _is_removed(err)
         if m is None:
             continue
-        line = lines[m[1]][int(m[2]) - 1]
+        idx = int(m[2]) - 1
+        line = lines[m[1]][idx] if 0 <= idx < len(lines[m[1]]) else None
         out.append({
             "attempt": attempt, "field": m[1], "location": err.text,
             "sentence": line.text.strip() if line is not None else None, "reason": err.detail,
@@ -49,14 +64,15 @@ def attempt_records(
             records.append(AttemptError(**base, location=err.text, sentence=sentence, sentences_in_field=None,
                                         removed=True))  # fmt: skip
         elif err.field == "context":
-            idx = next((i for i, c in enumerate(output.context, 1) if err.text and err.text in c.text), None)
+            hit = unique_match([c.text for c in output.context], err.text)
             records.append(AttemptError(
-                **base, location=f"context[{idx}]" if idx else "context",
-                sentence=output.context[idx - 1].text if idx else None, sentences_in_field=None, removed=False,
+                **base, location=f"context[{hit + 1}]" if hit is not None else "context",
+                sentence=output.context[hit].text if hit is not None else None, sentences_in_field=None, removed=False,
             ))  # fmt: skip
         else:
             sents = _sentences(getattr(output, err.field))
-            sentence = next((s for s in sents if err.text and err.text in s), None)
+            hit = unique_match(sents, err.text)
+            sentence = sents[hit] if hit is not None else None
             records.append(AttemptError(**base, location=err.field, sentence=sentence,
                                         sentences_in_field=len(sents), removed=False))  # fmt: skip
     return records

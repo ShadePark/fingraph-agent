@@ -191,3 +191,44 @@ def test_end_to_end_mock_run_shows_removed_first_sentence_and_final_context(run)
     [row] = attempt_rows(state["report"], state["output"])
     assert (row.attempt, row.first, row.removed, row.final) == (1, BAD, True, None)
     assert [c.text for c in state["output"].context] == [NOTICE]
+
+
+# ---------- 리뷰 반영: 추측하지 않기 ----------
+
+
+def test_unique_match_respects_number_boundaries_and_refuses_ambiguous_hits():
+    from fingraph.verify.attempts import unique_match
+
+    sentences = ["매출 15% 증가.", "영업이익 5% 감소."]
+    assert unique_match(sentences, "5%") == 1  # "15%" 안의 "5%"는 세지 않는다
+    assert unique_match(["영업이익 5% 감소.", "순이익도 5% 감소."], "5%") is None  # 두 문장에 있으면 비운다
+    assert unique_match(sentences, "없는 말") is None and unique_match(sentences, "") is None
+
+
+def test_ambiguous_error_leaves_sentence_empty_in_records_and_legacy_rows():
+    from fingraph.schemas import VerifierError
+    from ui.quotes import UNKNOWN_SENTENCE, verifier_error_rows
+
+    output = DraftOutput(signal="영업이익 5% 감소. 순이익도 5% 감소.", key="원인 미기재", key_source_ids=[],
+                         step="추가 확인 필요.", context=[])  # fmt: skip
+    err = VerifierError(rule="number", field="signal", text="5%", detail="SQL 값과 다름")
+    [rec] = attempt_records([err], output, 1, [])
+    assert rec.sentence is None and rec.sentences_in_field == 2
+    report = VerifierReport(detected=1, corrected=0, attempts=3, final_status="warning", errors=[err])
+    assert verifier_error_rows(report, output)[0].sentence == UNKNOWN_SENTENCE
+
+
+def test_step_is_never_paired_even_when_both_sides_are_one_sentence():
+    from ui.quotes import attempt_rows
+
+    step = _rec(field="step", location="step", text="목표주가", sentence="목표주가를 점검한다.")
+    final = FINAL.model_copy(update={"step": "수요 변화 확인 필요."})
+    [row] = attempt_rows(_report(step), final)
+    assert row.final is None and "대응하지 않아" in row.final_note
+
+
+def test_evidence_quote_ignores_unknown_stored_fields():
+    from api.service import EvidenceQuote
+
+    stored = {"text": "a", "field": "context", "quote": "a", "doc_id": DOC, "chunk_id": 236, "added_later": 1}
+    assert EvidenceQuote.model_validate(stored).chunk_id == 236

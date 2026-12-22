@@ -18,7 +18,8 @@ from pathlib import Path
 import psycopg
 from dotenv import load_dotenv
 
-from eval.experiments.ir_materials.extractor import HERE, extract_row, load_manifest
+from eval.experiments.ir_materials.extractor import HERE, extract_html_press_release, extract_row, load_manifest
+from eval.experiments.ir_materials.pdf_text import extract_pdf_pages
 from fingraph.config import db_params
 from fingraph.embed.ollama_embed import OllamaEmbedder
 from fingraph.ingest.ir_chunks import IrItem, plan_chunks, skip_reason
@@ -33,6 +34,15 @@ INSERT INTO chunks (doc_id, source_type, doc_name, doc_date, corp_code, text, is
                     ir_quarter, ir_page, ir_label, ir_doc_type)
 VALUES (%s, 'ir', %s, %s, %s, %s, FALSE, %s::vector, %s, %s, %s, %s)
 """
+
+
+def _has_hangul_pages(path: Path) -> bool:
+    """원인·전망 항목이 0개일 때 PDF 해석 실패(모든 쪽에 한글 없음)와 분류 결과 0개를 구분한다."""
+    if path.suffix.lower() == ".pdf":
+        pages = extract_pdf_pages(path)
+    else:
+        _, pages = extract_html_press_release(path.read_text(encoding="utf-8", errors="replace"))
+    return any(re.search(r"[가-힣]", p.text) for p in pages)
 
 
 def _check_extraction(row, items: list[IrItem]) -> None:
@@ -63,6 +73,11 @@ def main() -> None:
             raise RuntimeError(f"원본 파일을 읽지 못함: {row.local_file}")
         items = [IrItem(i.page, "원인", i.text) for i in summary.change_reasons]
         items += [IrItem(i.page, "전망", i.text) for i in summary.outlook]
+        if not items:
+            if not _has_hangul_pages(args.raw_root / row.local_file):
+                raise RuntimeError(f"추출 결과 이상(한글 없음): {row.company} {row.quarter} {row.doc_type}")
+            report.append({**_meta(fields), "status": "적재 없음: 원인·전망 항목 0개", "chunks": 0, "chars": 0})
+            continue
         _check_extraction(row, items)
         chunks = plan_chunks(fields, items)
         planned += chunks

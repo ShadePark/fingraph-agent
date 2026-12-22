@@ -232,3 +232,19 @@ def test_evidence_quote_ignores_unknown_stored_fields():
 
     stored = {"text": "a", "field": "context", "quote": "a", "doc_id": DOC, "chunk_id": 236, "added_later": 1}
     assert EvidenceQuote.model_validate(stored).chunk_id == 236
+
+
+def test_removed_key_sentence_that_survives_as_context_is_not_called_missing():
+    # 2026-12-22 삼성전자 2Q26 draft_v2 실제 생성(draft 97d7e7c5…): 첫 시도 Key[1]이 "당기 실적 공시 본문만 Key로
+    # 쓸 수 있다"로 빠졌고, 같은 문장이 최종 초안의 맥락 1에 남았다.
+    from fingraph.schemas import SourcedLine
+    from ui.quotes import REMOVED_LABEL, attempt_rows
+
+    removed = _rec(rule="source", field="key", location="key[1]", text="key[1]", sentence=NOTICE,
+                   sentences_in_field=None, removed=True, detail="당기 실적 공시 본문만 Key로 쓸 수 있다.")  # fmt: skip
+    final = FINAL.model_copy(update={"context": [SourcedLine(text=NOTICE, source_ids=[DOC])]})
+    [row] = attempt_rows(_report(removed), final)
+    assert row.final == NOTICE and "최종 초안에 없음" not in row.final_note
+    assert row.final_note == f"Key에서 {REMOVED_LABEL} · 같은 문장이 최종 초안의 맥락 1에 있음"
+    [gone] = attempt_rows(_report(removed), FINAL)
+    assert gone.final is None and gone.final_note == f"{REMOVED_LABEL} · 최종 초안에 없음"

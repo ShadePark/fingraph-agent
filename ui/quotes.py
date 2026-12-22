@@ -190,6 +190,20 @@ def _field_text(output: DraftOutput, field: str) -> str:
     return "\n".join(c.text for c in output.context) if field == "context" else getattr(output, field)
 
 
+def _same_sentence_in_final(output: DraftOutput, sentence: str | None) -> str | None:
+    """공백을 무시하고 완전히 같은 문장이 최종 초안 어느 항목에 있는지. 없으면 None."""
+    if not sentence:
+        return None
+    target = _compact(sentence)
+    for i, line in enumerate(output.context, 1):
+        if _compact(line.text) == target:
+            return f"맥락 {i}"
+    for field in ("signal", "key", "step"):
+        if any(_compact(s) == target for s in _final_sentences(output, field)):
+            return FIELD_LABELS[field]
+    return None
+
+
 def _final_sentences(output: DraftOutput, field: str) -> list[str]:
     return [s.strip() for s in _SENTENCE_END.split(getattr(output, field)) if s.strip()]
 
@@ -203,7 +217,13 @@ def attempt_rows(report: VerifierReport | None, final_output: DraftOutput) -> tu
         label = FIELD_LABELS.get(rec.field, rec.field)
         final, note = None, f"최종 초안의 {label}과 1:1로 대응하지 않아 짝짓지 않음"
         if rec.removed:
-            note = f"{REMOVED_LABEL} · 최종 초안에 없음"
+            # 같은 문장이 다른 항목(예: Key에서 빠져 맥락)에 남았으면 밝힌다.
+            # 공백만 다른 동일 문장일 때만 잇는다.
+            where = _same_sentence_in_final(final_output, rec.sentence)
+            if where:
+                final, note = rec.sentence, f"{label}에서 {REMOVED_LABEL} · 같은 문장이 최종 초안의 {where}에 있음"
+            else:
+                note = f"{REMOVED_LABEL} · 최종 초안에 없음"
         elif rec.attempt == report.attempts:
             # 마지막 시도의 문장도 렌더링(예: draft_v2 Step의 KG 조립)으로 바뀔 수 있어 실제로 남아 있을 때만 잇는다.
             kept = rec.sentence and rec.sentence in _field_text(final_output, rec.field)

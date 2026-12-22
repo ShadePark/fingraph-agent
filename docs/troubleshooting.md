@@ -67,3 +67,9 @@
 - 원인: 새 Step·관계 로직이 프롬프트 버전과 관계없이 verify_node·render에 들어갔고, run_eval이 프롬프트를 지정하지 않고 Deps 기본값에 기댔다.
 - 해결: 두 로직을 draft_v2에만 적용, run_eval은 `--prompt`(기본 draft_v1)를 받고 v2 결과는 `{pipeline}_{model}_draft_v2.jsonl`로 분리. 서비스 기본값은 draft_v2 유지 (이 기록과 같은 커밋).
 - 결과: 저장된 draft_v1 평가 40건(fingraph_bedrock·qwen)을 머지 후 코드로 다시 렌더링 40/40, 마지막 시도 Verifier 오류 40/40 일치. v1 회귀 테스트 1건·run_eval 테스트 2건 추가.
+
+### 2026-12-22 평가 Baseline 초안이 쌓인 뒤 실제 파이프라인 /drafts가 500 (Phase 5)
+- 문제: 로컬 API(실제 파이프라인 모드) `GET /drafts`가 `500 Internal Server Error`, 로그는 `ValidationError: 1 validation error for DraftOutput … input_value=None`.
+- 원인: Baseline 평가 초안 51건(baseline_v1)은 구조화 출력이 없어 `drafts.output_json`이 NULL인데, 목록·단건·종목 분기 조회 SQL이 pipeline을 가리지 않아 이 행을 `DraftOutput`으로 바꾸다 실패했다. 종목 분기 조회는 최신 행을 고르므로 Baseline 행이 캐시 초안으로 잡힐 수도 있었다.
+- 해결: `api/pipeline_service.py` 공통 SELECT에 `d.pipeline = 'fingraph'` 조건 추가, Baseline 행이 섞인 DB로 목록·단건·분기 조회를 검사하는 통합 테스트 추가 (이 커밋).
+- 결과: 수정 전 새 통합 테스트 실패 → 수정 후 integration 23 passed, unit 347 passed. 로컬 `GET /drafts` 200, FinGraph 초안 75건(draft_v1 55, draft_v2 20) 반환.

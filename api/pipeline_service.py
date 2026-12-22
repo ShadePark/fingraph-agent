@@ -61,19 +61,21 @@ SELECT d.draft_id, d.analyst_id, c.stock_code, d.fiscal_year, d.quarter,
        d.output_json, d.output_md, d.verifier_report, d.latency_ms
 FROM drafts d
 JOIN companies c ON c.corp_code = d.corp_code
+WHERE d.pipeline = 'fingraph'
 """
+# 평가 Baseline 초안은 output_json이 NULL이라 DraftResponse로 바꿀 수 없다. 화면·API는 FinGraph 초안만 다룬다.
 
 _LIST_DRAFTS_ALL_SQL = _SELECT_DRAFT_BASE + "ORDER BY d.created_at DESC"
-_LIST_DRAFTS_AS_OF_SQL = _SELECT_DRAFT_BASE + "WHERE d.as_of <= %s ORDER BY d.created_at DESC"
-_GET_DRAFT_SQL = _SELECT_DRAFT_BASE + "WHERE d.draft_id = %s"
+_LIST_DRAFTS_AS_OF_SQL = _SELECT_DRAFT_BASE + "AND d.as_of <= %s ORDER BY d.created_at DESC"
+_GET_DRAFT_SQL = _SELECT_DRAFT_BASE + "AND d.draft_id = %s"
 _FIND_DRAFT_SQL = (
     _SELECT_DRAFT_BASE
-    + "WHERE d.analyst_id = %s AND c.stock_code = %s AND d.fiscal_year = %s AND d.quarter = %s "
+    + "AND d.analyst_id = %s AND c.stock_code = %s AND d.fiscal_year = %s AND d.quarter = %s "
     + "ORDER BY d.as_of DESC, d.created_at DESC LIMIT 1"
 )
 _FIND_DRAFT_AS_OF_SQL = (
     _SELECT_DRAFT_BASE
-    + "WHERE d.analyst_id = %s AND c.stock_code = %s AND d.fiscal_year = %s AND d.quarter = %s "
+    + "AND d.analyst_id = %s AND c.stock_code = %s AND d.fiscal_year = %s AND d.quarter = %s "
     + "AND d.as_of <= %s ORDER BY d.as_of DESC, d.created_at DESC LIMIT 1"
 )
 

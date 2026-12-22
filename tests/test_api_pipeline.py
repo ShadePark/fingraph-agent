@@ -234,11 +234,11 @@ class FakeConn:
             return _FakeResult(one=(len(self.feedback_inserts), datetime.now(UTC)))
 
         if "FROM drafts d" in sql:
-            if "WHERE d.draft_id = %s" in sql:
+            if "d.draft_id = %s" in sql:
                 target = str(params[0])
                 match = next((r for r in self.draft_rows if str(r["draft_id"]) == target), None)
                 return _FakeResult(one=match)
-            if "WHERE d.analyst_id = %s" in sql:
+            if "d.analyst_id = %s" in sql:
                 analyst_id, stock_code, fy, q = params[:4]
                 as_of = params[4] if len(params) > 4 else None
                 for row in self.draft_rows:
@@ -776,5 +776,46 @@ def test_integration_get_evidence_sql_matches_chunk_doc_id_and_filters_as_of(db_
         assert evidence.kg_paths[0].edges[0].source_date == date(2026, 10, 20)
         assert evidence.kg_paths[0].edges[1].source_date == date(2026, 10, 21)
         assert any("원문을 찾지 못함" in rec.message for rec in caplog.records)
+    finally:
+        db_conn.execute(truncate_sql)
+
+
+@pytest.mark.integration
+def test_integration_baseline_drafts_without_output_json_are_not_listed_or_found(db_conn):
+    # 평가 Baseline 초안은 구조화 출력이 없어 output_json이 NULL이다. 목록·조회가 이 행에서 500을 내면 안 된다.
+    from psycopg.types.json import Jsonb
+
+    from fingraph.db.repo import insert_draft, upsert_company
+
+    truncate_sql = "TRUNCATE companies, disclosures, financials, chunks, drafts, feedback_logs, call_quota CASCADE"
+    db_conn.execute(truncate_sql)
+    try:
+        corp_code = "00164779"
+        upsert_company(db_conn, corp_code, "000660", f"corp {corp_code}")
+        common = {"analyst_id": "memory", "corp_code": corp_code, "fiscal_year": 2026, "quarter": 3,
+                  "model_id": "fake-llm", "as_of": date(2026, 10, 28), "output_md": SAMPLE_MD, "attempts": 1,
+                  "retrieval": Jsonb({}), "latency_ms": 10}  # fmt: skip
+        fingraph_id = insert_draft(db_conn, {**common, "pipeline": "fingraph", "prompt_version": "draft_v2",
+                                             "output_json": Jsonb(SAMPLE_OUTPUT.model_dump()),
+                                             "verifier_report": Jsonb(SAMPLE_REPORT.model_dump())})  # fmt: skip
+        # 같은 종목·분기에 더 늦게 저장된 Baseline 초안: find_draft가 이 행을 고르면 안 된다.
+        baseline_id = insert_draft(db_conn, {**common, "pipeline": "baseline", "prompt_version": "baseline_v1",
+                                             "output_json": None, "verifier_report": None})  # fmt: skip
+
+        service = PipelineDraftService(
+            db_params={},
+            config=load_app_config(),
+            analysts=load_analysts(),
+            connect_fn=lambda: _BorrowedConn(db_conn),
+            llm_factory=lambda cfg: FakeLLM(),
+            embedder_factory=FakeEmbedder,
+            kg_driver_factory=FakeNeo4jDriver,
+        )
+
+        assert [str(d.draft_id) for d in service.list_drafts()] == [fingraph_id]
+        assert [str(d.draft_id) for d in service.list_drafts(as_of=date(2026, 10, 28))] == [fingraph_id]
+        assert service.get_draft(UUID(baseline_id)) is None
+        found = service.find_draft("memory", "000660", 2026, 3)
+        assert found is not None and str(found.draft_id) == fingraph_id
     finally:
         db_conn.execute(truncate_sql)

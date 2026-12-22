@@ -30,7 +30,7 @@ SK하이닉스,000660,3Q26,IR발표자료,"SK hynix 2026년 3분기 실적 발�
 원익IPS,240810,2Q26,보도자료,없음,없음,공식 사이트(ips.co.kr 내부 보도자료 게시판 없음) 확인,Q07,2026-08-06,없음,없음,,https://www.ips.co.kr/ko/
 원익IPS,240810,2Q26,IR발표자료,없음,없음,공식 IR자료 게시판(irmaterial.php) 확인,Q07,2026-08-06,없음,없음,,https://www.ips.co.kr/ko/ir/irmaterial.php
 원익IPS,240810,3Q26,보도자료,없음,없음,공식 사이트(ips.co.kr 내부 보도자료 게시판 없음) 확인,Q08,2026-11-09,없음,없음,,https://www.ips.co.kr/ko/
-원익IPS,240810,3Q26,IR발표자료,Wonik IPS_IR_Kor_3Q26,2026-11-09,공식 IR자료 게시판 게시일,Q08,2026-11-09,사용 가능,수동수집필요(robots.txt /module 차단),,https://www.ips.co.kr/ko/ir/irmaterial.php
+원익IPS,240810,3Q26,IR발표자료,Wonik IPS_IR_Kor_3Q26,2026-11-09,공식 IR자료 게시판 게시일(PDF 표지 날짜 미표기·메타 생성일 2026-11-09),Q08,2026-11-09,사용 가능,직접 다운로드,data/raw/ir_materials/wonikips_3Q26_ir.pdf,https://www.ips.co.kr/ko/ir/irmaterial.php
 동진쎄미켐,005290,4Q25,보도자료,없음,없음,공식 회사소식 게시판(news.php) 실적 보도자료 없음,Q09,2026-02-26,없음,없음,,https://www.dongjin.com/promotion/news.php
 동진쎄미켐,005290,4Q25,IR발표자료,"기업설명회(IR) 자료 (동진쎄미켐 IR BOOK.pdf)",2026-04-08,공식 IR공고 게시일(제목 분기 미표기),Q09,2026-02-26,사용 불가,수동수집필요(robots.txt 403),,https://www.dongjin.com/investment/announcement_view.php?seq=140&s_keyname=&s_keyword=&page=1
 동진쎄미켐,005290,1Q26,보도자료,없음,없음,공식 회사소식 게시판(news.php) 실적 보도자료 없음,Q10,2026-05-07,없음,없음,,https://www.dongjin.com/promotion/news.php

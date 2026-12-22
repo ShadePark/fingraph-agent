@@ -34,6 +34,7 @@ from ui.formatting import (
     format_text_html,
     format_verifier_badge,
     resolve_review_copy_text,
+    split_context_lines,
     split_report_sections,
     table_to_csv,
     table_to_tsv,
@@ -195,10 +196,18 @@ def _render_draft_section(draft: DraftResponse) -> None:
     st.markdown(f"- **Step:** {step_html}", unsafe_allow_html=True)
 
     st.markdown("**밸류체인 영향 및 주요 맥락**")
-    for line in draft.output.context:
+    prose_lines, table_rows = split_context_lines(draft.output.context)
+    for line in prose_lines:
         line_html = format_text_html(line.text)
         badges_html = format_source_badges_html(line.source_ids)
         st.markdown(f"- {line_html}{badges_html}", unsafe_allow_html=True)
+    if table_rows:
+        # 공시 표의 행을 그대로 옮긴 줄은 읽기 어려워 본문에서 빼되, 숨긴 줄이 있다는 사실은 남긴다.
+        st.caption(f"공시 표의 행을 그대로 옮긴 맥락 {len(table_rows)}줄은 아래 '공시 원문 인용'에 접어 두었습니다.")
+        with st.expander(f"공시 원문 인용 ({len(table_rows)}줄)"):
+            for line in table_rows:
+                badges_html = format_source_badges_html(line.source_ids)
+                st.markdown(f"- {format_text_html(line.text)}{badges_html}", unsafe_allow_html=True)
 
     if sections.sources_line:
         st.markdown(format_text_html(sections.sources_line), unsafe_allow_html=True)

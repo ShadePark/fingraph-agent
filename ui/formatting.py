@@ -12,13 +12,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 
-from fingraph.schemas import DraftResponse, KGPath, RetrievedChunk, VerifierReport
+from fingraph.schemas import DraftResponse, KGPath, RetrievedChunk, SourcedLine, VerifierReport
 from fingraph.verify.numbers import extract_numbers
 
 MOCK_MARKER = "[MOCK]"
 SYNTHETIC_PREFIX = "SYN_"
 SYNTHETIC_LABEL = "(가상)"
 SYNTHETIC_ESTIMATE_LABEL = "가상 추정치"
+TABLE_ROW_MIN_CELLS = 3  # 칸 3개 이상(구분자 2개 이상)이면 문장이 아니라 공시 표의 행
 TABLE_HEADING = "### 분기 연결 실적 추이"
 CONTEXT_HEADING = "### 밸류체인 영향 및 주요 맥락"
 WARNING_PREFIX = "Verifier 경고"
@@ -133,6 +134,18 @@ def format_text_html(text: str) -> str:
     if is_mock_text(text):
         return f'<span class="mock-text" style="color: #6b7280;">{escaped}</span>'
     return escaped
+
+
+def is_table_row_text(text: str) -> bool:
+    """공시 표의 행을 그대로 옮긴 문장인지. 셀 구분자 '|'로 나뉜 칸이 TABLE_ROW_MIN_CELLS개 이상이면 표 행으로 본다."""
+    return len(text.split("|")) >= TABLE_ROW_MIN_CELLS
+
+
+def split_context_lines(lines: Sequence[SourcedLine]) -> tuple[list[SourcedLine], list[SourcedLine]]:
+    """맥락 줄을 (본문에 둘 문장, 접기 영역에 둘 공시 표 행)으로 나눈다. 순서는 유지한다."""
+    prose = [line for line in lines if not is_table_row_text(line.text)]
+    rows = [line for line in lines if is_table_row_text(line.text)]
+    return prose, rows
 
 
 def is_synthetic_source(source_id: str) -> bool:

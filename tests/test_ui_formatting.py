@@ -3,13 +3,14 @@
 from dataclasses import fields
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
 import requests
 
 from api.mock_service import MockDraftService
-from fingraph.schemas import DraftRequest, KGEdge, KGPath, RetrievedChunk, VerifierError, VerifierReport
+from fingraph.schemas import DraftRequest, KGEdge, KGPath, RetrievedChunk, SourcedLine, VerifierError, VerifierReport
 from ui import api_client
 from ui.formatting import (
     TOOLTIP_HAS_SOURCE,
@@ -31,6 +32,7 @@ from ui.formatting import (
     is_mock_text,
     is_synthetic_source,
     resolve_review_copy_text,
+    split_context_lines,
     split_report_sections,
     table_to_csv,
     table_to_tsv,
@@ -667,3 +669,48 @@ def test_sentence_evidence_snippet_and_sentence_keep_blank_lines_inside_html_blo
     rendered = format_sentence_evidence_html(item)
     assert "\n" not in rendered
     assert rendered.count("<br><br>") == 2
+
+
+# eval/results/fingraph_bedrock_draft_v2.jsonl의 실제 draft_v2 맥락 문장(Q19·Q14·Q04·Q16)
+V2_TABLE_ROW = "매출액 | 당해실적 | 79,318,746 | 52,576,287 | 50.9 | - | 22,231,952 | 256.8 | -"
+V2_TWO_BAR_ROW = "·당기실적('26.1Q) - 매출액(당해실적) - 영업이익(당해실적) | 133.00 133.00 57.20 57.20 | 133.87 133.87"
+V2_NOTICE_ROW = (
+    "정보제공대상자 | 국내외 기관투자자, 애널리스트, 언론기관, 일반투자자 등 정보제공(예정)일자 | "
+    "본 공정공시후 수시 제공"
+)
+V2_PROSE = (
+    "상기 내용 중 2026년 3분기 당해 및 누계실적은 외부감사인의 회계감사가 완료되지 않은 상태에서 작성된 자료이므로, "
+    "그 내용 중 일부는 회계검토 과정에서 변경 가능함."
+)
+
+
+def test_split_context_lines_moves_disclosure_table_rows_out_of_body_in_order():
+    lines = [SourcedLine(text=t, source_ids=["20260729800013"]) for t in
+             (V2_TABLE_ROW, V2_PROSE, V2_TWO_BAR_ROW, V2_NOTICE_ROW)]  # fmt: skip
+    prose, rows = split_context_lines(lines)
+    assert [line.text for line in prose] == [V2_PROSE]
+    assert [line.text for line in rows] == [V2_TABLE_ROW, V2_TWO_BAR_ROW, V2_NOTICE_ROW]
+
+
+def test_draft_section_folds_table_rows_into_expander_and_says_so():
+    from ui import app
+
+    draft = MockDraftService().list_drafts()[0]
+    context = [SourcedLine(text=V2_PROSE, source_ids=["20261029800087"]),
+               SourcedLine(text=V2_TABLE_ROW, source_ids=["20260729800013"])]  # fmt: skip
+    draft = draft.model_copy(update={"output": draft.output.model_copy(update={"context": context})})
+    with patch.object(app, "st") as st:
+        app._render_draft_section(draft)
+    body = [c.args[0] for c in st.markdown.call_args_list]
+    assert sum(V2_PROSE in b for b in body) == 1
+    assert sum("79,318,746" in b for b in body) == 1  # 접기 영역 안에서 한 번만
+    st.expander.assert_called_once_with("공시 원문 인용 (1줄)")
+    assert any("맥락 1줄" in c.args[0] for c in st.caption.call_args_list)
+
+
+def test_draft_section_has_no_expander_when_all_context_is_prose():
+    from ui import app
+
+    with patch.object(app, "st") as st:
+        app._render_draft_section(MockDraftService().list_drafts()[0])
+    st.expander.assert_not_called()

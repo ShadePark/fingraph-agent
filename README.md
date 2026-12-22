@@ -11,15 +11,21 @@ OpenDART 공개 공시·재무와 지식그래프(Neo4j)·벡터 검색(pgvector
 
 ---
 
-## 데모 영상 · 스크린샷 (등록 예정)
+## 화면 (저장된 초안 조회)
 
-> 로컬 시연 녹화 완료 후 실제 실행 화면으로 교체합니다(연출 금지).
+> 로컬에서 실행한 실제 화면입니다(삼성전자 2Q26, 저장된 `draft_v2` 초안). 아래쪽 자막 막대와 커서는 시연 녹화 때 덧씌운 것입니다.
 
-- **10초 요약 GIF:** 맨 위 `docs/assets/demo.gif` (저장된 초안 조회 화면)
-- **화면 스크린샷 자리:**
-  - `docs/assets/screen_01_draft_table.png` — 저장된 초안 조회 (`Signal / Key / Step` · 실적표 · 공시 접수번호 출처) *(촬영 예정)*
-  - `docs/assets/screen_02_verifier.png` — Verifier 결과 (통과 초록 배지 / 경고 노란 배지·사유 · 재생성 횟수) *(촬영 예정)*
-  - `docs/assets/screen_03_evidence.png` — 근거 패널 (검색 청크 `가상` 배지 · KG 2-hop 밸류체인 경로) *(촬영 예정)*
+**실적표:** 코드가 SQL 값으로 그린 분기 실적표(단위: 십억원)와 공시 접수번호 출처, DART 원문 링크
+
+![실적표: 2Q26P 매출액 171,500 · 영업이익 89,492 (십억원)](docs/assets/screen_01_draft_table.png)
+
+**Verifier 결과:** 저장된 검증 기록(재생성 1회 / 최대 2회 · 총 시도 2회 · 탐지 1건 / 보정 1건)과 문장별 배지
+
+![Verifier 결과와 문장별 근거](docs/assets/screen_02_verifier.png)
+
+**KG 근거:** KG 2-hop 경로와 근거 메모(가상 탐방 메모 `SYN_001.md`), `가상` 배지
+
+![KG 2-hop 경로와 가상 배지](docs/assets/screen_03_evidence.png)
 
 ---
 

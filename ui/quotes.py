@@ -162,3 +162,84 @@ def unsaved_error_note(report: VerifierReport | None) -> str | None:
         f"앞선 시도에서 탐지된 오류 {unsaved}건은 유형과 문장이 저장되지 않았습니다"
         " (저장되는 것은 마지막 시도에 남은 오류뿐입니다)."
     )
+
+
+# ---------- 시도별 검증 기록: 처음 쓴 문장 → 잡은 이유 → 최종 문장 ----------
+
+REMOVED_LABEL = "근거를 찾지 못해 제외"
+
+
+@dataclass(frozen=True)
+class AttemptRow:
+    attempt: int
+    rule: str
+    location: str
+    first: str | None  # 그 시도에서 처음 쓴 문장. 특정하지 못하면 None
+    reason: str
+    final: str | None  # 최종 문장. 정확히 대응할 때만 채운다
+    final_note: str  # 최종 문장 칸 설명
+    removed: bool
+
+
+def _field_text(output: DraftOutput, field: str) -> str:
+    return "\n".join(c.text for c in output.context) if field == "context" else getattr(output, field)
+
+
+def _final_sentences(output: DraftOutput, field: str) -> list[str]:
+    return [s.strip() for s in _SENTENCE_END.split(getattr(output, field)) if s.strip()]
+
+
+def attempt_rows(report: VerifierReport | None, final_output: DraftOutput) -> tuple[AttemptRow, ...]:
+    """저장된 시도별 오류를 화면 행으로 만든다. 최종 문장과 1:1로 대응하지 않으면 짝짓지 않는다."""
+    if report is None:
+        return ()
+    rows = []
+    for rec in report.attempt_errors:
+        label = FIELD_LABELS.get(rec.field, rec.field)
+        final, note = None, f"최종 초안의 {label}과 1:1로 대응하지 않아 짝짓지 않음"
+        if rec.removed:
+            note = f"{REMOVED_LABEL} · 최종 초안에 없음"
+        elif rec.attempt == report.attempts:
+            # 마지막 시도의 문장도 렌더링(예: draft_v2 Step의 KG 조립)으로 바뀔 수 있어 실제로 남아 있을 때만 잇는다.
+            kept = rec.sentence and rec.sentence in _field_text(final_output, rec.field)
+            final = rec.sentence if kept else None
+            note = "마지막 시도에 남은 오류(경고로 표시됨)" + ("" if kept else " · 최종 초안에서 같은 문장을 찾지 못함")
+        elif rec.field != "context" and rec.sentences_in_field == 1:
+            finals = _final_sentences(final_output, rec.field)
+            if len(finals) == 1:
+                final, note = finals[0], ""
+        rows.append(AttemptRow(
+            attempt=rec.attempt, rule=RULE_LABELS.get(rec.rule, rec.rule), location=rec.location,
+            first=rec.sentence, reason=f"'{rec.text}' — {rec.detail}", final=final, final_note=note,
+            removed=rec.removed,
+        ))  # fmt: skip
+    return tuple(rows)
+
+
+def attempt_row_html(row: AttemptRow) -> str:
+    """한 행을 HTML 카드로. 제외된 문장은 회색·취소선과 배지로 최종 초안 내용과 구분한다."""
+    first = html.escape(row.first) if row.first else '<span style="color:#6b7280;">(문장을 특정하지 못함)</span>'
+    if row.removed:
+        first = f'<span style="color:#6b7280;text-decoration:line-through;">{first}</span>'
+        badge = (
+            '<span class="removed-badge" style="display:inline-block;padding:1px 6px;margin-left:6px;border-radius:4px;'
+            f'background:#f3f4f6;color:#374151;border:1px solid #d1d5db;font-size:0.8em;">{REMOVED_LABEL}</span>'
+        )
+    else:
+        badge = ""
+    final = html.escape(row.final) if row.final else ""
+    note = f'<span style="color:#6b7280;">{html.escape(row.final_note)}</span>' if row.final_note else ""
+    border = "#d1d5db" if row.removed else "#fcd34d"
+    return (
+        f'<div class="attempt-row" style="border-left:3px solid {border};padding:6px 10px;margin:6px 0;'
+        'background:#fafafa;border-radius:4px;font-size:0.9em;line-height:1.5;">'
+        f"<div><strong>시도 {row.attempt}</strong> · {html.escape(row.rule)} · {html.escape(row.location)}{badge}</div>"
+        f"<div>① 처음 쓴 문장: {_block_br(first)}</div>"
+        f"<div>② 잡은 이유: {_block(row.reason)}</div>"
+        f"<div>③ 최종 문장: {_block_br(final)}{' ' if final and note else ''}{note}</div>"
+        "</div>"
+    )
+
+
+def _block_br(escaped: str) -> str:
+    return re.sub(r"\r?\n", "<br>", escaped)

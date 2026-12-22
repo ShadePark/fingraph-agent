@@ -39,7 +39,7 @@ from ui.formatting import (
     table_to_csv,
     table_to_tsv,
 )
-from ui.quotes import unsaved_error_note, verifier_error_rows
+from ui.quotes import attempt_row_html, attempt_rows, unsaved_error_note, verifier_error_rows
 
 ERROR_TYPES: tuple[str, ...] = ("수치오류", "출처누락", "인과비약", "기타")
 _LIVE_RESULT_KEY = "live_draft_result"
@@ -271,7 +271,16 @@ def _render_verifier_section(draft: DraftResponse) -> None:
 
 
 def _render_saved_errors(draft: DraftResponse) -> None:
-    """저장된 Verifier 오류(마지막 시도분)의 유형과 해당 문장. 앞선 시도분은 저장되지 않았음을 알린다."""
+    """시도별 기록이 있으면 "처음 쓴 문장 → 잡은 이유 → 최종 문장"으로, 없으면(이전 초안) 마지막 시도 오류만 보인다."""
+    rows = attempt_rows(draft.verifier_report, draft.output)
+    if rows:
+        st.markdown("**시도별 검증 기록** (처음 쓴 문장 → 잡은 이유 → 최종 문장)")
+        st.caption(
+            "'근거를 찾지 못해 제외'된 문장은 최종 초안에 없는 문장입니다. 최종 초안 내용은 위 리포트 초안을 보세요."
+        )
+        for row in rows:
+            st.markdown(attempt_row_html(row), unsafe_allow_html=True)
+        return
     rows = verifier_error_rows(draft.verifier_report, draft.output)
     if rows:
         st.markdown("**저장된 검증 오류 (마지막 시도)**")

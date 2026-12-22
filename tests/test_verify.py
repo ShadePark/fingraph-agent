@@ -153,7 +153,8 @@ def test_report_counts_all_attempts_and_corrections():
     fixed = build_report([[NUM, BAN], []])
     stuck = build_report([[BAN], [BAN], [BAN]])
 
-    assert fixed.model_dump() == {"detected": 2, "corrected": 2, "attempts": 2, "final_status": "pass", "errors": []}
+    assert fixed.model_dump() == {"detected": 2, "corrected": 2, "attempts": 2, "final_status": "pass", "errors": [],
+                                 "attempt_errors": []}  # fmt: skip
     assert (stuck.detected, stuck.corrected, stuck.attempts, stuck.final_status) == (3, 0, 3, "warning")
     assert stuck.errors == [BAN]
 

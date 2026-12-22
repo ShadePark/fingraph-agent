@@ -98,7 +98,7 @@ def test_passes_first_time_and_saves_draft_with_default_as_of(db):
 
     assert state["as_of"] == date(2026, 10, 28)  # 잠정실적 공시일 (SPEC 4.6)
     assert state["report"].model_dump() == {"detected": 0, "corrected": 0, "attempts": 1, "final_status": "pass",
-                                            "errors": []}  # fmt: skip
+                                            "errors": [], "attempt_errors": []}  # fmt: skip
     saved = db.execute("SELECT output_md, verifier_report, attempts FROM drafts WHERE draft_id = %s",
                        (state["draft_id"],)).fetchone()  # fmt: skip
     assert "# corp 00164779 (000660) 3Q26P 실적 코멘트 초안" in saved[0]

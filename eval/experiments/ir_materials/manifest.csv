@@ -15,3 +15,39 @@ SK하이닉스,000660,2Q26,보도자료,"SK하이닉스, 2026년 2분기 경영�
 SK하이닉스,000660,2Q26,IR발표자료,"SK hynix 2026년 2분기 실적 발표",2026-07-29,PDF 표지 표기일(IR 페이지 미표기),Q19,2026-07-29,사용 가능,수집완료,data/raw/ir_materials/skhynix_2Q26_ir.pdf,https://mis-prod-koce-homepage-cdn-01-blob-ep.azureedge.net/web/attach/21385112784047166.pdf
 SK하이닉스,000660,3Q26,보도자료,"SK하이닉스, 2026년 3분기 경영실적 발표",2026-10-28,공식 뉴스룸 게시일(article:published_time),Q20,2026-10-28,사용 가능,수집완료,data/raw/ir_materials/skhynix_3Q26_press.html,https://news.skhynix.co.kr/q3-2026-business-results/
 SK하이닉스,000660,3Q26,IR발표자료,"SK hynix 2026년 3분기 실적 발표",2026-10-28,공식 IR 페이지(UI-FR-IR06) 및 PDF 표지,Q20,2026-10-28,사용 가능,수집완료,data/raw/ir_materials/skhynix_3Q26_ir.pdf,https://mis-prod-koce-homepage-cdn-01-blob-ep.azureedge.net/web/attach/21453342523679851.pdf
+한미반도체,042700,4Q25,보도자료,없음,없음,공식 사이트(주주공고·공지사항·미디어센터) 확인,Q01,2026-02-06,없음,없음,,https://www.hanmisemi.com/
+한미반도체,042700,4Q25,IR발표자료,없음,없음,공식 사이트(주주공고·공지사항·미디어센터) 확인,Q01,2026-02-06,없음,없음,,https://www.hanmisemi.com/
+한미반도체,042700,1Q26,보도자료,없음,없음,공식 사이트(주주공고·공지사항·미디어센터) 확인,Q02,2026-05-15,없음,없음,,https://www.hanmisemi.com/
+한미반도체,042700,1Q26,IR발표자료,없음,없음,공식 사이트(주주공고·공지사항·미디어센터) 확인,Q02,2026-05-15,없음,없음,,https://www.hanmisemi.com/
+한미반도체,042700,2Q26,보도자료,없음,없음,공식 사이트(주주공고·공지사항·미디어센터) 확인,Q03,2026-07-14,없음,없음,,https://www.hanmisemi.com/
+한미반도체,042700,2Q26,IR발표자료,없음,없음,공식 사이트(주주공고·공지사항·미디어센터) 확인,Q03,2026-07-14,없음,없음,,https://www.hanmisemi.com/
+한미반도체,042700,3Q26,보도자료,없음,없음,공식 사이트(주주공고·공지사항·미디어센터) 확인,Q04,2026-10-30,없음,없음,,https://www.hanmisemi.com/
+한미반도체,042700,3Q26,IR발표자료,없음,없음,공식 사이트(주주공고·공지사항·미디어센터) 확인,Q04,2026-10-30,없음,없음,,https://www.hanmisemi.com/
+원익IPS,240810,4Q25,보도자료,없음,없음,공식 사이트(ips.co.kr 내부 보도자료 게시판 없음) 확인,Q05,2026-02-25,없음,없음,,https://www.ips.co.kr/ko/
+원익IPS,240810,4Q25,IR발표자료,없음,없음,공식 IR자료 게시판(irmaterial.php) 확인,Q05,2026-02-25,없음,없음,,https://www.ips.co.kr/ko/ir/irmaterial.php
+원익IPS,240810,1Q26,보도자료,없음,없음,공식 사이트(ips.co.kr 내부 보도자료 게시판 없음) 확인,Q06,2026-05-08,없음,없음,,https://www.ips.co.kr/ko/
+원익IPS,240810,1Q26,IR발표자료,없음,없음,공식 IR자료 게시판(irmaterial.php) 확인,Q06,2026-05-08,없음,없음,,https://www.ips.co.kr/ko/ir/irmaterial.php
+원익IPS,240810,2Q26,보도자료,없음,없음,공식 사이트(ips.co.kr 내부 보도자료 게시판 없음) 확인,Q07,2026-08-06,없음,없음,,https://www.ips.co.kr/ko/
+원익IPS,240810,2Q26,IR발표자료,없음,없음,공식 IR자료 게시판(irmaterial.php) 확인,Q07,2026-08-06,없음,없음,,https://www.ips.co.kr/ko/ir/irmaterial.php
+원익IPS,240810,3Q26,보도자료,없음,없음,공식 사이트(ips.co.kr 내부 보도자료 게시판 없음) 확인,Q08,2026-11-09,없음,없음,,https://www.ips.co.kr/ko/
+원익IPS,240810,3Q26,IR발표자료,Wonik IPS_IR_Kor_3Q26,2026-11-09,공식 IR자료 게시판 게시일,Q08,2026-11-09,사용 가능,수동수집필요(robots.txt /module 차단),,https://www.ips.co.kr/ko/ir/irmaterial.php
+동진쎄미켐,005290,4Q25,보도자료,없음,없음,공식 회사소식 게시판(news.php) 실적 보도자료 없음,Q09,2026-02-26,없음,없음,,https://www.dongjin.com/promotion/news.php
+동진쎄미켐,005290,4Q25,IR발표자료,"기업설명회(IR) 자료 (동진쎄미켐 IR BOOK.pdf)",2026-04-08,공식 IR공고 게시일(제목 분기 미표기),Q09,2026-02-26,사용 불가,수동수집필요(robots.txt 403),,https://www.dongjin.com/investment/announcement_view.php?seq=140&s_keyname=&s_keyword=&page=1
+동진쎄미켐,005290,1Q26,보도자료,없음,없음,공식 회사소식 게시판(news.php) 실적 보도자료 없음,Q10,2026-05-07,없음,없음,,https://www.dongjin.com/promotion/news.php
+동진쎄미켐,005290,1Q26,IR발표자료,"기업설명회(IR) 자료 (2026.05)",2026-05-27,공식 IR공고 게시일(제목 분기 미표기),Q10,2026-05-07,사용 불가,수동수집필요(robots.txt 403),,https://www.dongjin.com/investment/announcement_view.php?seq=153&s_keyname=&s_keyword=&page=1
+동진쎄미켐,005290,2Q26,보도자료,없음,없음,공식 회사소식 게시판(news.php) 실적 보도자료 없음,Q11,2026-08-06,없음,없음,,https://www.dongjin.com/promotion/news.php
+동진쎄미켐,005290,2Q26,IR발표자료,"기업설명회(IR) 자료(국문) (2026.09)",2026-09-04,공식 IR공고 게시일(제목 분기 미표기),Q11,2026-08-06,사용 불가,수동수집필요(robots.txt 403),,https://www.dongjin.com/investment/announcement_view.php?seq=154&s_keyname=&s_keyword=&page=1
+동진쎄미켐,005290,3Q26,보도자료,없음,없음,공식 회사소식 게시판(news.php) 실적 보도자료 없음,Q12,2026-11-03,없음,없음,,https://www.dongjin.com/promotion/news.php
+동진쎄미켐,005290,3Q26,IR발표자료,"기업설명회(IR) 자료 (2026.11)",2026-11-18,공식 IR공고 게시일(제목 분기 미표기),Q12,2026-11-03,사용 불가,수동수집필요(robots.txt 403),,https://www.dongjin.com/investment/announcement_view.php?seq=171&s_keyname=&s_keyword=&page=1
+삼성전자,005930,1Q25,보도자료,"삼성전자, 2025년 1분기 실적 발표",2025-04-30,공식 뉴스룸 게시일,holdout,,holdout,수동수집필요(자동요청 타임아웃),,https://news.samsung.com/kr/%ec%82%bc%ec%84%b1%ec%a0%84%ec%9e%90-2025%eb%85%84-1%eb%b6%84%ea%b8%b0-%ec%8b%a4%ec%a0%81-%eb%b0%9c%ed%91%9c
+삼성전자,005930,1Q25,IR발표자료,"삼성전자 경영설명회: 2025년 1분기",2025-04-30,공식 IR 행사 페이지(events/),holdout,,holdout,수집완료,data/raw/ir_materials/samsung_1Q25_ir.pdf,https://images.samsung.com/kdp/ir/events/2025/2025_1Q_conference_kor.pdf
+삼성전자,005930,2Q25,보도자료,"삼성전자, 2025년 2분기 실적 발표",2025-07-31,공식 뉴스룸 게시일,holdout,,holdout,수동수집필요(자동요청 타임아웃),,https://news.samsung.com/kr/%ec%82%bc%ec%84%b1%ec%a0%84%ec%9e%90-2025%eb%85%84-2%eb%b6%84%ea%b8%b0-%ec%8b%a4%ec%a0%81-%eb%b0%9c%ed%91%9c
+삼성전자,005930,2Q25,IR발표자료,"삼성전자 경영설명회: 2025년 2분기",2025-07-31,공식 IR 행사 페이지(events/),holdout,,holdout,수집완료,data/raw/ir_materials/samsung_2Q25_ir.pdf,https://images.samsung.com/kdp/ir/events/2025/2025_2Q_conference_kor.pdf
+삼성전자,005930,3Q25,보도자료,"삼성전자, 2025년 3분기 실적 발표",2025-10-30,공식 뉴스룸 게시일,holdout,,holdout,수동수집필요(자동요청 타임아웃),,https://news.samsung.com/kr/%ec%82%bc%ec%84%b1%ec%a0%84%ec%9e%90-2025%eb%85%84-3%eb%b6%84%ea%b8%b0-%ec%8b%a4%ec%a0%81-%eb%b0%9c%ed%91%9c
+삼성전자,005930,3Q25,IR발표자료,"삼성전자 경영설명회: 2025년 3분기",2025-10-30,공식 IR 행사 페이지(events/),holdout,,holdout,수집완료,data/raw/ir_materials/samsung_3Q25_ir.pdf,https://images.samsung.com/kdp/ir/events/2025/2025_3Q_conference_kor.pdf
+SK하이닉스,000660,1Q25,보도자료,"SK하이닉스, 2025년 1분기 경영실적 발표",2025-04-24,공식 뉴스룸 게시일(article:published_time),holdout,,holdout,수집완료,data/raw/ir_materials/skhynix_1Q25_press.html,https://news.skhynix.co.kr/1q-2025-business-results/
+SK하이닉스,000660,1Q25,IR발표자료,"SK hynix 2025년 1분기 실적 발표",2025-04-24,PDF 표지 표기일(IR 페이지 미표기),holdout,,holdout,수집완료,data/raw/ir_materials/skhynix_1Q25_ir.pdf,https://mis-prod-koce-homepage-cdn-01-blob-ep.azureedge.net/web/attach/5001602000453898.pdf
+SK하이닉스,000660,2Q25,보도자료,"SK하이닉스, 2025년 2분기 경영실적 발표",2025-07-24,공식 뉴스룸 게시일(article:published_time),holdout,,holdout,수집완료,data/raw/ir_materials/skhynix_2Q25_press.html,https://news.skhynix.co.kr/2q-2025-business-results/
+SK하이닉스,000660,2Q25,IR발표자료,"SK hynix 2025년 2분기 실적 발표",2025-07-24,PDF 표지 표기일(IR 페이지 미표기),holdout,,holdout,수집완료,data/raw/ir_materials/skhynix_2Q25_ir.pdf,https://mis-prod-koce-homepage-cdn-01-blob-ep.azureedge.net/web/attach/40103430510206655.pdf
+SK하이닉스,000660,3Q25,보도자료,"SK하이닉스, 2025년 3분기 경영실적 발표",2025-10-29,공식 뉴스룸 게시일(article:published_time),holdout,,holdout,수집완료,data/raw/ir_materials/skhynix_3Q25_press.html,https://news.skhynix.co.kr/3q-2025-business-results/
+SK하이닉스,000660,3Q25,IR발표자료,"SK hynix 2025년 3분기 실적 발표",2025-10-29,PDF 표지 표기일(IR 페이지 미표기),holdout,,holdout,수집완료,data/raw/ir_materials/skhynix_3Q25_ir.pdf,https://mis-prod-koce-homepage-cdn-01-blob-ep.azureedge.net/web/attach/3127626302604830.pdf

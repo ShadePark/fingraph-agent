@@ -21,7 +21,7 @@ from eval.experiments.ir_materials.pdf_text import PageText, extract_pdf_pages
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 
-Usability = Literal["사용 가능", "사용 불가", "사용 불가(공개일 미확인)"]
+Usability = Literal["사용 가능", "사용 불가", "사용 불가(공개일 미확인)", "없음", "holdout"]
 
 _DISCLAIMER_RE = re.compile(
     r"유의사항|Disclaimer|외부감사인의\s*(?:회계)?(?:감사|검토)|예측정보|자본시장과\s*금융투자업"
@@ -88,10 +88,16 @@ class DocumentSummary:
 
 def evaluate_usability(published_date: str, as_of: str) -> Usability:
     """Block materials published after eval_as_of or with unconfirmed dates."""
-    if not published_date or published_date.strip() == "미확인":
+    pub_s = published_date.strip() if published_date else ""
+    as_of_s = as_of.strip() if as_of else ""
+    if pub_s == "없음":
+        return "없음"
+    if not pub_s or pub_s == "미확인":
         return "사용 불가(공개일 미확인)"
-    pub = date.fromisoformat(published_date.strip())
-    cutoff = date.fromisoformat(as_of.strip())
+    if not as_of_s:
+        return "holdout"
+    pub = date.fromisoformat(pub_s)
+    cutoff = date.fromisoformat(as_of_s)
     return "사용 가능" if pub <= cutoff else "사용 불가"
 
 

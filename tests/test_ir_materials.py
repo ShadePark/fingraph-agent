@@ -26,6 +26,9 @@ OFFICIAL_HOSTS = {
     "news.skhynix.co.kr",
     "www.skhynix.com",
     "mis-prod-koce-homepage-cdn-01-blob-ep.azureedge.net",
+    "www.hanmisemi.com",
+    "www.ips.co.kr",
+    "www.dongjin.com",
 }
 
 
@@ -52,17 +55,25 @@ def _build_minimal_pdf(content_stream: bytes, cmap_stream: bytes) -> bytes:
     return b"%PDF-1.7\n" + b"".join(objs) + b"%%EOF\n"
 
 
-def test_manifest_covers_both_companies_four_quarters_and_official_hosts():
+def test_manifest_covers_all_five_companies_and_holdout_on_official_hosts():
     rows = load_manifest()
-    assert len(rows) == 16
-    keys = {(r.company, r.quarter, r.doc_type) for r in rows}
-    expected = {
+    assert len(rows) == 52
+    eval_keys = {(r.company, r.quarter, r.doc_type) for r in rows if r.eval_question_id != "holdout"}
+    expected_eval = {
         (company, quarter, doc_type)
-        for company in ("삼성전자", "SK하이닉스")
+        for company in ("삼성전자", "SK하이닉스", "한미반도체", "원익IPS", "동진쎄미켐")
         for quarter in ("4Q25", "1Q26", "2Q26", "3Q26")
         for doc_type in ("보도자료", "IR발표자료")
     }
-    assert keys == expected
+    assert eval_keys == expected_eval
+    holdout_keys = {(r.company, r.quarter, r.doc_type) for r in rows if r.eval_question_id == "holdout"}
+    expected_holdout = {
+        (company, quarter, doc_type)
+        for company in ("삼성전자", "SK하이닉스")
+        for quarter in ("1Q25", "2Q25", "3Q25")
+        for doc_type in ("보도자료", "IR발표자료")
+    }
+    assert holdout_keys == expected_holdout
     for row in rows:
         assert urlparse(row.source_url).netloc in OFFICIAL_HOSTS
 
@@ -72,20 +83,26 @@ def test_manifest_usability_matches_eval_set_as_of():
     rows = load_manifest()
     unusable = []
     for row in rows:
+        if row.eval_question_id == "holdout":
+            assert row.eval_as_of == ""
+            assert row.usability == "holdout"
+            continue
         qid, as_of = cutoffs[(row.stock_code, row.quarter)]
         assert row.eval_question_id == qid
         assert row.eval_as_of == as_of
         assert row.usability == evaluate_usability(row.published_date, as_of)
         if row.usability == "사용 불가":
             unusable.append((row.company, row.quarter, row.doc_type))
-    # SK hynix 4Q25 IR PDF cover date 2026-01-29 is after Q17 as_of 2026-01-28.
     assert ("SK하이닉스", "4Q25", "IR발표자료") in unusable
+    assert {("동진쎄미켐", q, "IR발표자료") for q in ("4Q25", "1Q26", "2Q26", "3Q26")}.issubset(set(unusable))
 
 
 def test_evaluate_usability_handles_boundaries_and_unconfirmed_dates():
     assert evaluate_usability("2026-01-28", "2026-01-28") == "사용 가능"
     assert evaluate_usability("2026-01-29", "2026-01-28") == "사용 불가"
     assert evaluate_usability("미확인", "2026-01-28") == "사용 불가(공개일 미확인)"
+    assert evaluate_usability("없음", "2026-01-28") == "없음"
+    assert evaluate_usability("2025-04-30", "") == "holdout"
 
 
 def test_pdf_text_extracts_unicode_and_splits_two_column_slide(tmp_path: Path):

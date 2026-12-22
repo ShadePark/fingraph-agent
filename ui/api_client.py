@@ -13,6 +13,7 @@ import requests
 from pydantic import TypeAdapter
 
 from fingraph.schemas import DraftRequest, DraftResponse, FeedbackRequest, KGPath, RetrievedChunk
+from ui.quotes import QuoteRef
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +25,7 @@ LIVE_TIMEOUT_S = 300.0  # 로컬 Qwen(7B) + 재생성 최대 2회 소요 시간�
 _DRAFT_LIST_ADAPTER = TypeAdapter(list[DraftResponse])
 _CHUNK_LIST_ADAPTER = TypeAdapter(list[RetrievedChunk])
 _KG_PATH_LIST_ADAPTER = TypeAdapter(list[KGPath])
+_QUOTE_LIST_ADAPTER = TypeAdapter(list[QuoteRef])
 
 
 class ApiConnectionError(RuntimeError):
@@ -51,6 +53,7 @@ class AnalystOption:
 class DraftEvidence:
     chunks: tuple[RetrievedChunk, ...] = ()
     kg_paths: tuple[KGPath, ...] = ()
+    quotes: tuple[QuoteRef, ...] = ()  # draft_v2 인용 구절(선택 항목, 없으면 빈 튜플)
 
 
 def resolve_api_base_url() -> str:
@@ -153,7 +156,8 @@ class FinGraphApiClient:
         data = self._request("GET", f"/drafts/{draft_id}/evidence")
         chunks = tuple(_CHUNK_LIST_ADAPTER.validate_python(data.get("chunks", [])))
         kg_paths = tuple(_KG_PATH_LIST_ADAPTER.validate_python(data.get("kg_paths", [])))
-        return DraftEvidence(chunks=chunks, kg_paths=kg_paths)
+        quotes = tuple(_QUOTE_LIST_ADAPTER.validate_python(data.get("quotes", [])))
+        return DraftEvidence(chunks=chunks, kg_paths=kg_paths, quotes=quotes)
 
     def submit_feedback(self, req: FeedbackRequest) -> dict[str, Any]:
         return self._request("POST", "/feedback", json_body=req.model_dump(mode="json"))

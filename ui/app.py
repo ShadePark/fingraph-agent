@@ -39,6 +39,7 @@ from ui.formatting import (
     table_to_csv,
     table_to_tsv,
 )
+from ui.quotes import unsaved_error_note, verifier_error_rows
 
 ERROR_TYPES: tuple[str, ...] = ("수치오류", "출처누락", "인과비약", "기타")
 _LIVE_RESULT_KEY = "live_draft_result"
@@ -266,13 +267,26 @@ def _render_verifier_section(draft: DraftResponse) -> None:
         else:
             st.warning("검증 경고가 발생했습니다.")
 
+    _render_saved_errors(draft)
+
+
+def _render_saved_errors(draft: DraftResponse) -> None:
+    """저장된 Verifier 오류(마지막 시도분)의 유형과 해당 문장. 앞선 시도분은 저장되지 않았음을 알린다."""
+    rows = verifier_error_rows(draft.verifier_report, draft.output)
+    if rows:
+        st.markdown("**저장된 검증 오류 (마지막 시도)**")
+        st.table([{"유형": r.rule, "위치": r.location, "해당 문장": r.sentence, "내용": r.detail} for r in rows])
+    note = unsaved_error_note(draft.verifier_report)
+    if note:
+        st.caption(note)
+
 
 def _render_evidence_panel(draft: DraftResponse, evidence: DraftEvidence, evidence_error: str | None) -> None:
     st.subheader("5. 근거 패널")
     if evidence_error:
         st.info(evidence_error)
 
-    sentence_items = build_sentence_evidences(draft, evidence.chunks, evidence.kg_paths)
+    sentence_items = build_sentence_evidences(draft, evidence.chunks, evidence.kg_paths, evidence.quotes)
     tab_sentences, tab_chunks, tab_kg = st.tabs(
         [
             f"문장별 근거 ({len(sentence_items)})",

@@ -24,6 +24,7 @@ from api.service import (
     DraftEvidence,
     DraftNotFoundError,
     DraftValidationError,
+    EvidenceQuote,
     FeedbackRecord,
     QuotaExceededError,
     ServiceUnavailableError,
@@ -184,7 +185,20 @@ def _parse_retrieval_evidence(conn: Any, retrieval: dict[str, Any] | None, draft
             log.info("drafts.retrieval에 kg_evidence가 없어 구형 kg_paths 근거 표시를 생략함")
         kg_paths = ()
 
-    return DraftEvidence(chunks=chunks, kg_paths=kg_paths)
+    return DraftEvidence(chunks=chunks, kg_paths=kg_paths, quotes=_restore_quotes(retrieval, chunks))
+
+
+def _restore_quotes(retrieval: dict[str, Any], chunks: tuple[RetrievedChunk, ...]) -> tuple[EvidenceQuote, ...]:
+    """원문이 기준일 이내로 조회된 청크(as_of 필터를 통과한 chunks)를 가리키는 인용만 돌려준다."""
+    available = {(c.chunk_id, c.doc_id) for c in chunks if c.text != MISSING_CHUNK_TEXT}
+    quotes = []
+    for item in retrieval.get("quotes") or []:
+        quote = EvidenceQuote.model_validate(item)
+        if (quote.chunk_id, quote.doc_id) not in available:
+            log.warning("인용 구절의 원문 청크가 근거에 없어 제외: chunk_id=%s doc_id=%s", quote.chunk_id, quote.doc_id)
+            continue
+        quotes.append(quote)
+    return tuple(quotes)
 
 
 def _classify_pipeline_value_error(err: ValueError) -> RuntimeError:

@@ -819,3 +819,63 @@ def test_integration_baseline_drafts_without_output_json_are_not_listed_or_found
         assert found is not None and str(found.draft_id) == fingraph_id
     finally:
         db_conn.execute(truncate_sql)
+
+
+@pytest.mark.integration
+def test_integration_evidence_quotes_drop_chunks_after_as_of(db_conn):
+    # draft_v2 인용 구절은 원문 청크가 as_of 이하로 조회될 때만 내보낸다(불변식 2).
+    from psycopg.types.json import Jsonb
+
+    from fingraph.db.repo import insert_draft, upsert_company
+
+    truncate_sql = "TRUNCATE companies, disclosures, financials, chunks, drafts, feedback_logs, call_quota CASCADE"
+    db_conn.execute(truncate_sql)
+    try:
+        corp_code = "00164779"
+        upsert_company(db_conn, corp_code, "000660", f"corp {corp_code}")
+
+        def insert_chunk(doc_id: str, doc_date: date, text: str) -> int:
+            row = db_conn.execute(
+                "INSERT INTO chunks (doc_id, source_type, doc_name, doc_date, corp_code, text, is_synthetic) "
+                "VALUES (%s, 'dart', %s, %s, %s, %s, FALSE) RETURNING chunk_id",
+                (doc_id, doc_id, doc_date, corp_code, text),
+            ).fetchone()
+            return int(row[0])
+
+        ok_id = insert_chunk("20261028800036", date(2026, 10, 28), "동 정보는 잠정치로서 향후 확정치와는 다를 수 있음.")
+        late_id = insert_chunk("20261029000001", date(2026, 10, 29), "기준일 이후 공시 문장.")
+        meta = [
+            {"chunk_id": cid, "doc_id": did, "source_type": "dart", "doc_name": did, "doc_date": "2026-10-28",
+             "corp_code": corp_code, "is_synthetic": False}
+            for cid, did in ((ok_id, "20261028800036"), (late_id, "20261029000001"))
+        ]  # fmt: skip
+        notice = "동 정보는 잠정치로서 향후 확정치와는 다를 수 있음."
+        quotes = [
+            {"field": "context", "text": notice, "quote": notice, "doc_id": "20261028800036", "chunk_id": ok_id},
+            {"field": "context", "text": "기준일 이후 공시 문장.", "quote": "기준일 이후 공시 문장.",
+             "doc_id": "20261029000001", "chunk_id": late_id},
+        ]  # fmt: skip
+        draft_id = insert_draft(
+            db_conn,
+            {
+                "analyst_id": "memory", "corp_code": corp_code, "fiscal_year": 2026, "quarter": 3,
+                "pipeline": "fingraph", "model_id": "fake-llm", "prompt_version": "draft_v2",
+                "as_of": date(2026, 10, 28), "output_json": Jsonb(SAMPLE_OUTPUT.model_dump()), "output_md": SAMPLE_MD,
+                "attempts": 1, "verifier_report": Jsonb(SAMPLE_REPORT.model_dump()),
+                "retrieval": Jsonb({"chunks": meta, "kg_evidence": [], "quotes": quotes}), "latency_ms": 10,
+            },
+        )  # fmt: skip
+        service = PipelineDraftService(
+            db_params={},
+            config=load_app_config(),
+            analysts=load_analysts(),
+            connect_fn=lambda: _BorrowedConn(db_conn),
+            llm_factory=lambda cfg: FakeLLM(),
+            embedder_factory=FakeEmbedder,
+            kg_driver_factory=FakeNeo4jDriver,
+        )
+        evidence = service.get_evidence(UUID(draft_id))
+        assert [(q.chunk_id, q.doc_id) for q in evidence.quotes] == [(ok_id, "20261028800036")]
+        assert all("기준일 이후" not in q.quote for q in evidence.quotes)
+    finally:
+        db_conn.execute(truncate_sql)

@@ -1,0 +1,164 @@
+"""draft_v2 인용 구절 표시와 저장된 Verifier 오류 정리(화면 전용, 생성 로직과 무관)."""
+
+import html
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from fingraph.schemas import DraftOutput, RetrievedChunk, VerifierReport
+
+QUOTE_PROMPT = "draft_v2"  # 인용 구절을 저장하는 프롬프트 버전
+QUOTE_WINDOW = 160  # 강조한 구절 앞뒤로 보여 줄 원문 글자 수
+RULE_LABELS = {
+    "number": "수치 불일치",
+    "transition": "흑전·적전·적지 표기",
+    "banned_term": "금지어",
+    "source": "출처",
+}
+FIELD_LABELS = {"signal": "Signal", "key": "Key", "step": "Step", "context": "맥락"}
+_REMOVED_LINE = re.compile(r"^(key|context)\[(\d+)\]$")
+_SENTENCE_END = re.compile(r"(?<=[.!?。])\s+|\n+")
+
+
+@dataclass(frozen=True)
+class QuoteRef:
+    """API가 돌려준 인용 구절 한 건(api.service.EvidenceQuote와 같은 필드)."""
+
+    field: str
+    text: str
+    doc_id: str
+    chunk_id: int
+    quote: str
+
+
+@dataclass(frozen=True)
+class QuoteView:
+    """화면에 그릴 인용 구절: 원문 안 강조 HTML과 문서 메타."""
+
+    quote: str
+    doc_id: str
+    chunk_id: int
+    title: str
+    doc_date: str | None
+    is_synthetic: bool
+    excerpt_html: str  # 원문 일부(이스케이프 완료) + <mark>구절</mark>
+    found: bool  # 원문 안에서 구절 위치를 찾았는지
+
+
+@dataclass(frozen=True)
+class ErrorRow:
+    rule: str
+    location: str
+    sentence: str
+    detail: str
+
+
+def _compact(text: str) -> str:
+    return "".join(text.split())
+
+
+def locate_quote(body: str, quote: str) -> tuple[int, int] | None:
+    """공백 차이를 무시하고(검증과 같은 기준) 원문에서 구절의 [시작, 끝) 위치를 찾는다."""
+    target = _compact(quote)
+    if not target:
+        return None
+    positions = [i for i, ch in enumerate(body) if not ch.isspace()]
+    start = "".join(body[i] for i in positions).find(target)
+    if start == -1:
+        return None
+    return positions[start], positions[start + len(target) - 1] + 1
+
+
+def _block(text: str) -> str:
+    # 줄바꿈이 남으면 Streamlit 마크다운이 HTML 블록을 끊는다.
+    return re.sub(r"\r?\n", "<br>", html.escape(text))
+
+
+def highlight_quote_html(body: str, quote: str, window: int = QUOTE_WINDOW) -> tuple[str, bool]:
+    span = locate_quote(body, quote)
+    if span is None:
+        return _block(quote), False
+    start, end = span
+    left, right = max(0, start - window), min(len(body), end + window)
+    return (
+        ("…" if left else "")
+        + _block(body[left:start])
+        + f'<mark class="quote-mark" style="background:#fde68a;padding:0 2px;">{_block(body[start:end])}</mark>'
+        + _block(body[end:right])
+        + ("…" if right < len(body) else ""),
+        True,
+    )
+
+
+def quote_views(
+    field: str, text: str, quotes: Sequence[QuoteRef], chunks: Sequence[RetrievedChunk]
+) -> tuple[QuoteView, ...]:
+    """Key는 Key 인용 전부, 맥락 문장은 문장이 같은 인용만 고른다."""
+    by_key = {(c.chunk_id, c.doc_id): c for c in chunks}
+    picked = [q for q in quotes if q.field == field and (field == "key" or _compact(q.text) == _compact(text))]
+    views = []
+    for q in picked:
+        chunk = by_key.get((q.chunk_id, q.doc_id))
+        excerpt, found = highlight_quote_html(chunk.text, q.quote) if chunk else (_block(q.quote), False)
+        views.append(
+            QuoteView(
+                quote=q.quote,
+                doc_id=q.doc_id,
+                chunk_id=q.chunk_id,
+                title=(chunk.doc_name if chunk and chunk.doc_name else q.doc_id),
+                doc_date=chunk.doc_date.isoformat() if chunk else None,
+                is_synthetic=bool(chunk and chunk.is_synthetic),
+                excerpt_html=excerpt,
+                found=found,
+            )
+        )
+    return tuple(views)
+
+
+def missing_quote_note(prompt_version: str, field: str) -> str | None:
+    """Key·맥락 문장에 인용 구절이 없을 때 화면에 남길 한 줄. Signal·Step은 인용 대상이 아니다."""
+    if field not in ("key", "context"):
+        return None
+    if prompt_version != QUOTE_PROMPT:
+        return f"인용 구절 없음: {prompt_version} 초안은 문장별 인용 구절을 저장하지 않습니다(문서 단위 출처만 표시)."
+    return "인용 구절 없음: 이 문장에 저장된 원문 인용 구절이 없습니다."
+
+
+def _sentence_with(text: str, needle: str) -> str:
+    for sentence in _SENTENCE_END.split(text):
+        if needle and needle in sentence:
+            return sentence.strip()
+    return text.strip()
+
+
+def verifier_error_rows(report: VerifierReport | None, output: DraftOutput) -> tuple[ErrorRow, ...]:
+    """마지막 시도에 남아 저장된 오류를 유형·위치·해당 문장으로 정리한다."""
+    if report is None:
+        return ()
+    fields = {"signal": output.signal, "key": output.key, "step": output.step}
+    rows = []
+    for err in report.errors:
+        removed = _REMOVED_LINE.match(err.text)
+        if removed:
+            location = f"{FIELD_LABELS[removed[1]]} {removed[2]}번째 후보 문장"
+            sentence = "(검증 실패로 삭제됨, 문장 본문은 저장하지 않음)"
+        elif err.field == "context":
+            line = next((c.text for c in output.context if err.text in c.text), "")
+            location, sentence = FIELD_LABELS["context"], _sentence_with(line, err.text) if line else "(문장 없음)"
+        else:
+            location, sentence = FIELD_LABELS[err.field], _sentence_with(fields[err.field], err.text)
+        rows.append(ErrorRow(RULE_LABELS.get(err.rule, err.rule), location, sentence, f"'{err.text}' — {err.detail}"))
+    return tuple(rows)
+
+
+def unsaved_error_note(report: VerifierReport | None) -> str | None:
+    """앞선 시도에서 탐지됐지만 유형·문장이 저장되지 않은 오류 수를 알린다."""
+    if report is None:
+        return None
+    unsaved = report.detected - len(report.errors)
+    if unsaved <= 0:
+        return None
+    return (
+        f"앞선 시도에서 탐지된 오류 {unsaved}건은 유형과 문장이 저장되지 않았습니다"
+        " (저장되는 것은 마지막 시도에 남은 오류뿐입니다)."
+    )

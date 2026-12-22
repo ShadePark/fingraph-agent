@@ -1,6 +1,7 @@
 """계약 파일이 서로 맞는지 확인: mock_response.json ↔ schemas, get_quarterly 시그니처, 테스트 DB 가드."""
 
 import inspect
+import json
 from pathlib import Path
 
 import pytest
@@ -68,3 +69,14 @@ def test_retrieved_chunk_requires_doc_date_for_as_of_filter():
     with pytest.raises(ValueError):
         RetrievedChunk.model_validate({"chunk_id": 1, "doc_id": "x", "source_type": "memo", "doc_name": None,
                                        "corp_code": None, "text": "t", "is_synthetic": True})  # fmt: skip
+
+
+def test_verifier_report_attempt_errors_is_optional_and_fixed():
+    # 2026-12-22 계약 변경(사용자 승인): 시도별 오류. 이전 초안·mock은 이 키 없이도 읽혀야 한다.
+    from fingraph.schemas import AttemptError, VerifierReport
+
+    assert not VerifierReport.model_fields["attempt_errors"].is_required()
+    assert list(AttemptError.model_fields) == [
+        "attempt", "rule", "field", "location", "text", "sentence", "sentences_in_field", "removed", "detail",
+    ]  # fmt: skip
+    assert all("attempt_errors" not in d["verifier_report"] for d in json.loads(MOCK.read_text(encoding="utf-8")))

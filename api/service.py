@@ -3,8 +3,10 @@
 import os
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict
 
 from fingraph.schemas import DraftResponse, FeedbackRequest, KGPath, RetrievedChunk
 
@@ -53,12 +55,26 @@ class FeedbackRecord:
     created_at: datetime
 
 
+class EvidenceQuote(BaseModel):
+    """draft_v2가 Key·맥락 문장마다 인용해 검증을 통과한 원문 구절(drafts.retrieval.quotes 한 항목)."""
+
+    # 화면 표시용 선택 항목이라 저장 형식에 필드가 늘어도 초안을 열 수 있게 모르는 필드는 무시한다.
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    field: Literal["key", "context"]
+    text: str  # 초안에 남은 문장
+    doc_id: str
+    chunk_id: int
+    quote: str  # 청크 원문에서 그대로 복사한 구절
+
+
 @dataclass(frozen=True)
 class DraftEvidence:
-    """초안 생성에 사용된 근거 청크(RetrievedChunk)와 KG 2-hop 경로(KGPath)."""
+    """초안 생성에 사용된 근거 청크(RetrievedChunk)와 KG 2-hop 경로(KGPath), draft_v2 인용 구절."""
 
     chunks: tuple[RetrievedChunk, ...] = ()
     kg_paths: tuple[KGPath, ...] = ()
+    quotes: tuple[EvidenceQuote, ...] = ()  # draft_v1·baseline 초안은 비어 있다
 
 
 class DraftService(Protocol):

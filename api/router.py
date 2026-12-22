@@ -11,13 +11,14 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from api.service import (
     DraftDataIntegrityError,
     DraftNotFoundError,
     DraftService,
     DraftValidationError,
+    EvidenceQuote,
     LiveNotSupportedError,
     QuotaExceededError,
     ServiceUnavailableError,
@@ -48,6 +49,7 @@ class AnalystSummary(_Frozen):
 class EvidenceResponse(_Frozen):
     chunks: list[RetrievedChunk]
     kg_paths: list[KGPath]
+    quotes: list[EvidenceQuote] = Field(default_factory=list)  # 선택 항목. draft_v1·baseline·mock은 빈 리스트
 
 
 class FeedbackResponse(_Frozen):
@@ -215,7 +217,9 @@ def get_draft_evidence(draft_id: UUID, request: Request) -> EvidenceResponse:
             status_code=status.HTTP_404_NOT_FOUND,
             detail="초안을 찾을 수 없습니다.",
         )
-    return EvidenceResponse(chunks=list(evidence.chunks), kg_paths=list(evidence.kg_paths))
+    return EvidenceResponse(
+        chunks=list(evidence.chunks), kg_paths=list(evidence.kg_paths), quotes=list(evidence.quotes)
+    )
 
 
 @router.post("/feedback", response_model=FeedbackResponse, status_code=status.HTTP_201_CREATED)

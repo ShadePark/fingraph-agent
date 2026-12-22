@@ -5,7 +5,15 @@ from typing import TypedDict
 
 from fingraph.config import AnalystProfile
 from fingraph.estimates import EstimateComparison
-from fingraph.schemas import DraftOutput, KGPath, QuarterRow, RetrievedChunk, VerifierError, VerifierReport
+from fingraph.schemas import (
+    AttemptError,
+    DraftOutput,
+    KGPath,
+    QuarterRow,
+    RetrievedChunk,
+    VerifierError,
+    VerifierReport,
+)
 
 
 class DraftState(TypedDict, total=False):
@@ -32,6 +40,8 @@ class DraftState(TypedDict, total=False):
     quote_errors: list[VerifierError]
     quotes: list[dict]  # draft_v2에서 마지막 시도에 통과한 문장별 근거
     attempt_errors: list[list[VerifierError]]
+    attempt_records: list[AttemptError]  # 시도별 오류(유형·위치·해당 문장·사유). 재시도 프롬프트에는 쓰지 않는다
+    removed_sentences: list[dict]  # draft_v2 인용 검증에서 지운 문장(시도·위치·문장·사유). retrieval에만 저장
     model_id: str
     # render / save
     report: VerifierReport

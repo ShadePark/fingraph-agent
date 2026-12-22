@@ -22,6 +22,7 @@ from fingraph.kg.step import STEP_TOPICS, render_step
 from fingraph.llm.llm_client import LLMClient, LLMError
 from fingraph.render.report import SourceDoc, quarter_label, render_report, render_table
 from fingraph.schemas import ChunkRetriever, DraftOutput, KGPath, KGRetriever, RetrievedChunk
+from fingraph.verify.attempts import attempt_records, removed_lines
 from fingraph.verify.kg_relations import check_kg_relations
 from fingraph.verify.quotes import QuotedDraft, check_quotes
 from fingraph.verify.rules import VerifyContext, build_report, verify
@@ -211,8 +212,11 @@ def draft(state: DraftState, deps: Deps) -> DraftState:
             output = schema.model_validate(result.parsed_json)
             update: DraftState = {"model_id": result.model_id}
             if isinstance(output, QuotedDraft):
-                output, errors, quotes = check_quotes(output, state["chunks"], _cur(state).rcept_no)
-                update.update(quote_errors=errors, quotes=quotes)
+                raw = output
+                output, errors, quotes = check_quotes(raw, state["chunks"], _cur(state).rcept_no)
+                removed = removed_lines(raw, errors, len(state["attempt_errors"]) + 1)
+                update.update(quote_errors=errors, quotes=quotes,
+                              removed_sentences=[*state.get("removed_sentences", []), *removed])  # fmt: skip
             if comparison := state.get("comparison"):
                 output = comparison.with_summary(output)
             update["output"] = output
@@ -238,7 +242,10 @@ def verify_node(state: DraftState, deps: Deps) -> DraftState:
     errors.extend(state.get("quote_errors", []))
     if deps.prompt_version == "draft_v2":
         errors.extend(check_kg_relations(state["output"].step, f"KR:{state['stock_code']}", state["kg_paths"]))
-    return {"attempt_errors": [*state["attempt_errors"], errors]}
+    attempt = len(state["attempt_errors"]) + 1
+    records = attempt_records(errors, state["output"], attempt, state.get("removed_sentences", []))
+    return {"attempt_errors": [*state["attempt_errors"], errors],
+            "attempt_records": [*state.get("attempt_records", []), *records]}  # fmt: skip
 
 
 def after_verify(state: DraftState) -> str:
@@ -248,7 +255,9 @@ def after_verify(state: DraftState) -> str:
 
 
 def render(state: DraftState, deps: Deps) -> DraftState:
-    report = build_report(state["attempt_errors"])
+    report = build_report(state["attempt_errors"]).model_copy(
+        update={"attempt_errors": state.get("attempt_records", [])}
+    )
     warning = None
     if report.final_status == "warning":
         warning = f"재생성 {MAX_REGENERATIONS}회 후에도 남은 오류 {len(report.errors)}건: " + ", ".join(
@@ -274,6 +283,7 @@ def _retrieval_record(state: DraftState) -> dict[str, Any]:
 
     - chunks: 청크 메타데이터(본문은 chunks 테이블에서 chunk_id로 다시 읽는다)
     - quotes: draft_v2의 최종 Key·맥락 문장과 인용 구절
+    - removed_sentences: draft_v2 인용 검증에서 지운 문장(시도·위치·문장·사유). 최종 초안에는 없다
     - kg_paths: [source, rel, target, source, rel, target, is_synthetic] (평가용. 마지막 값: 관계 중 가상 포함)
     - kg_evidence: 경로별 관계 2개 전체(근거 문장·출처 문서·날짜·가상 여부)
     """
@@ -281,6 +291,7 @@ def _retrieval_record(state: DraftState) -> dict[str, Any]:
     return {
         "query": state["query"],
         **({"quotes": state["quotes"]} if "quotes" in state else {}),
+        **({"removed_sentences": state["removed_sentences"]} if "removed_sentences" in state else {}),
         "filings": sorted(state["filings"]),
         "chunks": [c.model_dump(mode="json", exclude={"text"}) for c in state["chunks"]],
         "kg_paths": [[*(x for e in p.edges for x in (e.source, e.relation, e.target)),

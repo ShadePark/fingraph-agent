@@ -46,12 +46,28 @@ class VerifierError(_Frozen):
     detail: str  # 사람이 읽는 설명
 
 
+class AttemptError(_Frozen):
+    """시도별 Verifier 오류 기록(화면의 "처음 쓴 문장 → 잡은 이유 → 최종 문장"용). 재시도 프롬프트에는 쓰지 않는다."""
+
+    attempt: int = Field(ge=1)  # 몇 번째 시도에서 잡혔는지 (1 = 첫 생성)
+    rule: VerifierRule  # 유형
+    field: DraftField
+    location: str  # 위치: "signal" | "key" | "step" | "context[i]" | 인용 검증 후보 "key[i]"·"context[i]"
+    text: str  # 문제가 된 부분
+    sentence: str | None  # 그 시도 초안에서 문제가 된 문장. 특정하지 못하면 None
+    sentences_in_field: int | None  # 그 시도에서 해당 항목(signal·key·step)의 문장 수. 맥락·삭제 후보는 None
+    removed: bool  # 인용 검증에서 근거를 찾지 못해 최종 초안에서 제외된 문장
+    detail: str  # 사유
+
+
 class VerifierReport(_Frozen):
     detected: int = Field(ge=0)  # 모든 시도에서 나온 불일치 건수
     corrected: int = Field(ge=0)  # 재생성으로 해소된 건수
     attempts: int = Field(ge=1)  # 첫 생성 포함 시도 횟수 (재생성 최대 2회 → 최대 3)
     final_status: Literal["pass", "warning"]  # warning: 재생성 후에도 오류가 남아 경고를 붙여 종료
     errors: list[VerifierError]  # 마지막 시도에 남은 오류. pass면 빈 리스트
+    # 선택 항목(2026-12-22 추가): 모든 시도의 오류. 이전에 저장된 초안은 빈 리스트로 읽힌다.
+    attempt_errors: list[AttemptError] = Field(default_factory=list)
 
 
 # --- 분기 실적 행 (SPEC 4.5, repo.get_quarterly 반환 원소)

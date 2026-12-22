@@ -215,7 +215,7 @@ def test_get_draft_evidence_in_mock_mode_returns_empty_lists_and_404_for_unknown
     missing_resp = client.get(f"/drafts/{UNKNOWN_DRAFT_ID}/evidence")
 
     assert ok_resp.status_code == 200
-    assert ok_resp.json() == {"chunks": [], "kg_paths": []}
+    assert ok_resp.json() == {"chunks": [], "kg_paths": [], "quotes": []}
     assert missing_resp.status_code == 404
 
 

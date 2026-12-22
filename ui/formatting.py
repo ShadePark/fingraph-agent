@@ -14,6 +14,7 @@ from datetime import date
 
 from fingraph.schemas import DraftResponse, KGPath, RetrievedChunk, SourcedLine, VerifierReport
 from fingraph.verify.numbers import extract_numbers
+from ui.quotes import QuoteRef, QuoteView, missing_quote_note, quote_views
 
 MOCK_MARKER = "[MOCK]"
 SYNTHETIC_PREFIX = "SYN_"
@@ -122,6 +123,8 @@ class SentenceEvidence:
     text: str
     statuses: tuple[StatusPill, ...]
     snippets: tuple[SourceSnippet, ...]
+    quotes: tuple[QuoteView, ...] = ()  # draft_v2 인용 구절. 있으면 문서 단위 스니펫 대신 보인다
+    quote_note: str | None = None  # Key·맥락에 인용 구절이 없을 때 안내
 
 
 def is_mock_text(text: str) -> bool:
@@ -456,8 +459,14 @@ def build_sentence_evidences(
     draft: DraftResponse,
     chunks: Sequence[RetrievedChunk] = (),
     kg_paths: Sequence[KGPath] = (),
+    quotes: Sequence[QuoteRef] = (),
 ) -> tuple[SentenceEvidence, ...]:
-    """Signal·Key·Step·Context 문장별 검토 상태 배지와 출처 스니펫을 구성한다."""
+    """Signal·Key·Step·Context 문장별 검토 상태 배지와 출처 스니펫(draft_v2는 인용 구절)을 구성한다."""
+
+    def quote_fields(field: str, text: str) -> dict:
+        views = quote_views(field, text, quotes, chunks)
+        return {"quotes": views, "quote_note": None if views else missing_quote_note(draft.prompt_version, field)}
+
     chunks_by_doc: dict[str, list[RetrievedChunk]] = {}
     for chunk in chunks:
         chunks_by_doc.setdefault(chunk.doc_id, []).append(chunk)
@@ -506,6 +515,7 @@ def build_sentence_evidences(
                 report=report,
             ),
             snippets=key_snippets,
+            **quote_fields("key", draft.output.key),
         )
     )
 
@@ -550,6 +560,7 @@ def build_sentence_evidences(
                     report=report,
                 ),
                 snippets=ctx_snippets,
+                **quote_fields("context", line.text),
             )
         )
 
@@ -586,12 +597,38 @@ def format_sentence_evidence_html(item: SentenceEvidence) -> str:
         if snippet_blocks
         else '<div style="margin-top:6px;font-size:0.85em;color:#6b7280;">연결된 출처 스니펫이 없습니다.</div>'
     )
+    if item.quotes:
+        snippets_html = "".join(_quote_block_html(view) for view in item.quotes)
+    elif item.quote_note:
+        snippets_html = (
+            f'<div class="quote-note" style="margin-top:6px;font-size:0.85em;color:#92400e;">'
+            f"{html.escape(item.quote_note)}</div>{snippets_html}"
+        )
     return (
         '<div class="sentence-evidence-card" '
         'style="border:1px solid #e5e7eb;border-radius:8px;padding:10px 12px;margin-bottom:10px;">'
         f'<div style="margin-bottom:6px;"><strong>{html.escape(item.label)}</strong> {badges_html}</div>'
         f'<div style="font-size:0.94em;line-height:1.5;">{sentence_html}</div>'
         f"{snippets_html}"
+        "</div>"
+    )
+
+
+def _quote_block_html(view: QuoteView) -> str:
+    """인용 구절 1건: 문서명·날짜·가상 배지·DART 링크와, 원문 안에서 강조한 구절."""
+    syn_badge = _synthetic_badge_html() if view.is_synthetic else ""
+    date_text = f" · {html.escape(view.doc_date)}" if view.doc_date else ""
+    not_found = (
+        ""
+        if view.found
+        else '<div style="font-size:0.82em;color:#92400e;">원문에서 구절 위치를 찾지 못해 구절만 표시합니다.</div>'
+    )
+    return (
+        '<div class="quote-evidence" style="margin-top:6px;padding:8px 10px;border-left:3px solid #f59e0b;'
+        'background:#fffbeb;border-radius:4px;">'
+        f'<div style="font-size:0.84em;color:#475569;margin-bottom:3px;"><strong>인용 구절</strong> · '
+        f"{html.escape(view.title)}{date_text} · chunk {view.chunk_id}{syn_badge}{_dart_link_html(view.doc_id)}</div>"
+        f'<div style="font-size:0.88em;line-height:1.5;color:#1f2937;">{view.excerpt_html}</div>{not_found}'
         "</div>"
     )
 

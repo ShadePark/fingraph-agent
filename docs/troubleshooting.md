@@ -73,3 +73,9 @@
 - 원인: Baseline 평가 초안 51건(baseline_v1)은 구조화 출력이 없어 `drafts.output_json`이 NULL인데, 목록·단건·종목 분기 조회 SQL이 pipeline을 가리지 않아 이 행을 `DraftOutput`으로 바꾸다 실패했다. 종목 분기 조회는 최신 행을 고르므로 Baseline 행이 캐시 초안으로 잡힐 수도 있었다.
 - 해결: `api/pipeline_service.py` 공통 SELECT에 `d.pipeline = 'fingraph'` 조건 추가, Baseline 행이 섞인 DB로 목록·단건·분기 조회를 검사하는 통합 테스트 추가 (이 커밋).
 - 결과: 수정 전 새 통합 테스트 실패 → 수정 후 integration 23 passed, unit 347 passed. 로컬 `GET /drafts` 200, FinGraph 초안 75건(draft_v1 55, draft_v2 20) 반환.
+
+### 2026-12-22 로컬 화면에서 종목·분기를 바꿀 때마다 약 7초 지연 (Phase 7)
+- 문제: 시연 녹화 준비 중 Streamlit에서 애널리스트·분기를 바꿀 때마다 재실행에 7.2초가 걸렸다. API 응답 시간은 `GET /drafts` 2.09초, `GET /drafts/{id}/evidence` 2.07초였다.
+- 원인: 로컬 `.env`에 `POSTGRES_HOST`가 없어 기본값 `localhost`를 썼다. Windows에서 `localhost`는 `::1`과 `127.0.0.1`로 풀리는데, Docker Postgres는 `127.0.0.1:5432`에만 열려 있다. 그래서 DB 연결마다 `::1` 시도가 2.04초 만에 실패한 뒤 IPv4로 넘어갔다(직접 연결 측정: `localhost` 2.085초, `::1` 실패 2.041초, `127.0.0.1` 0.02초).
+- 해결: 로컬 `.env`에 `POSTGRES_HOST=127.0.0.1`을 추가했다(`.env`는 커밋하지 않음, 코드 변경 없음). 개발·배포 compose는 api 컨테이너에 `POSTGRES_HOST: postgres`를 직접 지정하고 `env_file`을 쓰지 않아 이 값이 컨테이너에 들어가지 않는다(`docker compose config`로 두 설정 모두 `POSTGRES_HOST: postgres` 확인).
+- 결과: `GET /drafts` 2.09초 → 0.08초, `GET /drafts/{id}/evidence` 2.07초 → 0.04초.

@@ -1,0 +1,116 @@
+"""draft_v2 전용 모델 응답을 검증하고 공개 DraftOutput으로 변환한다."""
+
+import re
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError, WrapValidator, field_validator
+from pydantic.json_schema import SkipJsonSchema
+
+from fingraph.schemas import DraftOutput, RetrievedChunk, SourcedLine, VerifierError
+
+NO_CAUSE = "공시에서 원인 확인 불가"
+_METRIC = re.compile(r"실적|매출|이익|손익|손실|수익성|흑자|적자")
+_CAUSAL = re.compile(r"원인|요인|기인|때문|로인해|로인한|영향으로|에따른|에따라|덕분|견인|이끌|주도|힘입")
+_UNCERTAIN = re.compile(
+    r"추정|예상|전망|가능성|보인다|수있|수없|미확인|미기재|미상|미정|조사중|검토중|불명|불가|않|아니|아님|없|못했|여부|[?？]"
+)
+_END = re.compile(r"[!?。]|(?<!\d)\.|\.(?!\d)")
+
+
+class QuotedSentence(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    text: str
+    doc_id: str
+    chunk_id: int
+    quote: str
+
+
+def _validate_sentence(value, handler):
+    # 모델에는 네 필드를 모두 요구한다. 누락·타입 오류는 해당 문장만 source 재시도로 보낸다.
+    try:
+        return handler(value)
+    except ValidationError:
+        return None
+
+
+Sentence = Annotated[QuotedSentence | SkipJsonSchema[None], WrapValidator(_validate_sentence)]
+
+
+class QuotedDraft(BaseModel):
+    signal: str
+    key: list[Sentence]
+    step: str
+    context: list[Sentence]
+
+    @field_validator("key", "context", mode="before")
+    @classmethod
+    def _as_lines(cls, value):
+        # 구형 Key 문자열 등도 인용 누락으로 처리해 다른 문장의 검증을 계속한다.
+        return value if isinstance(value, list) else [value]
+
+
+def _compact(text: str) -> str:
+    return "".join(text.split())
+
+
+def _explicit_cause(quote: str, body: str) -> bool:
+    # '…증가한 것은 아니다'에서 앞부분만 잘라 인용하거나 표 제목을 인용하는 것을 막는다.
+    sentence = quote.removesuffix(".")
+    if sentence not in _END.split(body) or sentence.rstrip("|:：-–—").endswith(("원인", "요인", "때문", "영향으로")):
+        return False
+    return bool(_METRIC.search(quote) and _CAUSAL.search(quote) and not _UNCERTAIN.search(quote))
+
+
+def _problem(line: QuotedSentence, chunk: RetrievedChunk | None, key: bool, receipt: str) -> str | None:
+    if chunk is None:
+        return "text, doc_id, chunk_id, quote를 한 청크에서 모두 채워라."
+    quote, text, body = _compact(line.quote), _compact(line.text), _compact(chunk.text)
+    if not quote or quote not in body:
+        return "지정한 청크 본문에서 연속된 quote를 공백 외 변경 없이 복사하라."
+    end = _END.search(text)
+    if not text or (end and end.end() != len(text)) or "\n" in line.text.strip():
+        return "항목 하나에 한 문장만 써라."
+    if text != quote:
+        return "text는 quote 그대로 써라. 원문에 없는 해석을 덧붙이지 마라."
+    if key:
+        if chunk.source_type != "dart" or chunk.is_synthetic or chunk.doc_id != receipt:
+            return "당기 실적 공시 본문만 Key로 쓸 수 있다. 없으면 key=[]로 써라."
+        if not _explicit_cause(quote, body):
+            return "공시가 실적 원인을 명시한 문장만 써라. 없으면 key=[]로 써라."
+    elif _CAUSAL.search(quote):
+        return "실적 원인은 Key에서만 다루고 맥락에서는 생략하라."
+    return None
+
+
+def check_quotes(
+    draft: QuotedDraft, chunks: list[RetrievedChunk], receipt: str
+) -> tuple[DraftOutput, list[VerifierError], list[dict]]:
+    """검증에 성공한 문장과 인용만 반환한다. 오류에는 삭제한 문장의 본문을 넣지 않는다."""
+    by_id = {(c.doc_id, c.chunk_id): c for c in chunks}
+    errors = []
+    quotes = []
+
+    def accepted(field: Literal["key", "context"], lines: list[Sentence]) -> list[QuotedSentence]:
+        valid = []
+        for i, line in enumerate(lines, 1):
+            problem = "문장마다 text, doc_id, chunk_id, quote를 모두 써라."
+            if line is not None:
+                chunk = by_id.get((line.doc_id, line.chunk_id))
+                problem = _problem(line, chunk, field == "key", receipt)
+                if problem is None:
+                    valid.append(line)
+                    quotes.append({"field": field, **line.model_dump()})
+                    continue
+            errors.append(VerifierError(rule="source", field=field, text=f"{field}[{i}]", detail=problem))
+        return valid
+
+    keys = accepted("key", draft.key)
+    context = accepted("context", draft.context)
+    output = DraftOutput(
+        signal=draft.signal,
+        key=" ".join(line.text.strip() for line in keys) or NO_CAUSE,
+        key_source_ids=list(dict.fromkeys(line.doc_id for line in keys)),
+        step=draft.step,
+        context=[SourcedLine(text=line.text.strip(), source_ids=[line.doc_id]) for line in context],
+    )
+    return output, errors, quotes

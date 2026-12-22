@@ -1,17 +1,18 @@
 """mock_response.json을 DraftResponse로 제공하는 Mock 서비스.
 
-DB(fingraph.db)와 Agent(fingraph.agent)를 import하지 않고 계약 스키마(DraftResponse)만 사용한다.
+DB(fingraph.db)와 Agent(fingraph.agent)를 import하지 않는다.
 mock 파일은 시작 시가 아니라 실제 요청 시점에 지연 로드하며, 동시 요청에도 안전하게 ID와 호출량을 관리한다.
 """
 
 import itertools
 import logging
+import re
 import threading
 from datetime import UTC, date, datetime
 from pathlib import Path
 from uuid import UUID
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 from api.service import (
     DraftEvidence,
@@ -20,12 +21,44 @@ from api.service import (
     QuotaExceededError,
     ServiceUnavailableError,
 )
-from fingraph.schemas import DraftResponse, FeedbackRequest
+from fingraph.estimates import comparison_for, estimates_enabled
+from fingraph.ingest.prelim_parser import parse_prelim
+from fingraph.render.report import add_estimate_column, estimate_disclaimer
+from fingraph.schemas import DraftResponse, FeedbackRequest, QuarterRow
 
 log = logging.getLogger(__name__)
 
 DEFAULT_MOCK_PATH = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "mock_response.json"
 _DRAFT_LIST_ADAPTER = TypeAdapter(list[DraftResponse])
+
+
+def _with_estimate(draft: DraftResponse) -> DraftResponse:
+    """기본 모의 초안의 공시 접수번호로 원 단위 실적을 복원한다. 원본 JSON은 유지한다."""
+    match = re.search(
+        r"^\| 구분 \|.*\n(?:\|.*\n){5}자료: 전자공시\(접수번호 (\d{14})\)", draft.output_md, re.MULTILINE
+    )
+    if not match or draft.pipeline != "fingraph":
+        return draft
+    receipt = match[1]
+    path = DEFAULT_MOCK_PATH.parent / "prelim" / f"{receipt}.html"
+    filed = date.fromisoformat(receipt[:8])
+    if filed > draft.as_of or not path.is_file():
+        return draft
+    p = parse_prelim(path.read_text(encoding="utf-8"))
+    if (p.fiscal_year, p.quarter) != (draft.fy, draft.q):
+        return draft
+    actual = QuarterRow(
+        fiscal_year=p.fiscal_year, quarter=p.quarter, status="P", basis=p.basis, available_at=filed,
+        revenue=p.revenue, op_income=p.op_income, net_income_ctl=p.net_income_ctl, rcept_no=receipt,
+    )
+    comparison = comparison_for(draft.analyst_id, draft.stock_code, actual, draft.as_of)
+    if not comparison:
+        return draft
+    output = comparison.with_summary(draft.output)
+    md = estimate_disclaimer(draft.output_md, comparison)
+    md = md.replace(match[0], add_estimate_column(match[0], comparison), 1)
+    md = md.replace(draft.output.signal, output.signal, 1)
+    return draft.model_copy(update={"output": output, "output_md": md})
 
 
 class MockDataUnavailableError(ServiceUnavailableError):
@@ -54,7 +87,9 @@ class MockDraftService:
             try:
                 raw = path.read_text(encoding="utf-8")
                 drafts = tuple(_DRAFT_LIST_ADAPTER.validate_json(raw))
-            except (OSError, ValidationError) as e:
+                if self._mock_path is None and estimates_enabled():
+                    drafts = tuple(_with_estimate(draft) for draft in drafts)
+            except (OSError, ValueError) as e:
                 log.warning("Mock 초안 데이터 로드 실패: %s", type(e).__name__)
                 raise MockDataUnavailableError("초안 데이터를 불러올 수 없습니다.") from e
             self._drafts = drafts

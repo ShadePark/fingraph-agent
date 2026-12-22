@@ -87,6 +87,7 @@ def db(db_conn):
 def deps(conn, llm, chunks=(MEMO,), paths=()) -> Deps:
     return Deps(
         conn=conn, llm=llm, analysts=load_analysts(),
+        prompt_version="draft_v1",  # GOOD은 평가 당시의 문서 ID 기반 응답이다.
         retrieve_chunks=lambda query, corp_codes, as_of, k: list(chunks),
         retrieve_kg=lambda canonical_id, as_of, limit: list(paths),
     )  # fmt: skip

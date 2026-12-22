@@ -15,6 +15,7 @@ PYTHONPATH="src;." python eval/run_eval.py --pipeline baseline --provider ollama
 | `--pipeline` | `fingraph` \| `baseline` | SPEC 9.2 |
 | `--provider` | `bedrock` \| `ollama` | `fingraph.llm.factory.make_client(config, provider)` |
 | `--ids` | `Q01,Q02,...` (생략하면 20문항 전부) | |
+| `--prompt` | `draft_v1`(기본) \| `draft_v2` | FinGraph만. 기존 결과 파일은 draft_v1 재현용이고, `draft_v2`는 `{pipeline}_{model}_draft_v2.jsonl`에 따로 저장한다. 서비스 기본값은 draft_v2 |
 
 - 2×2 = 4개 조합, 조합마다 20문항, temperature 0, 1회 실행 (SPEC 9.2).
 - DB는 운영 DB(`.env`의 `POSTGRES_DB`). 초안은 `drafts`에 저장되고 결과 파일에는 `draft_id`를 남긴다.

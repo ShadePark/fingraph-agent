@@ -21,9 +21,9 @@ def results(tmp_path, monkeypatch) -> Path:
 
 
 def fake_evaluate(calls: list[str]):
-    def evaluate(item, pipeline, provider):
+    def evaluate(item, pipeline, provider, prompt):
         calls.append(item.id)
-        return {"pipeline": pipeline, "provider": provider, "output_md": f"초안 {item.id}"}
+        return {"pipeline": pipeline, "provider": provider, "prompt_version": prompt, "output_md": f"초안 {item.id}"}
 
     return evaluate
 
@@ -84,3 +84,21 @@ def test_fingraph_connects_to_aura_through_open_driver(results, monkeypatch):
 
     assert code == 1
     assert read(results)[0]["error"].startswith("DriverOpened")
+
+
+def test_default_prompt_is_draft_v1_and_v2_goes_to_separate_file(results, monkeypatch):
+    # 기존 결과 파일은 draft_v1 재현용. draft_v2는 덮어쓰지 않고 _draft_v2 파일로 간다.
+    calls: list[str] = []
+    monkeypatch.setattr(run_eval, "_evaluate", fake_evaluate(calls))
+
+    run_eval.main(["--pipeline", "fingraph", "--provider", "bedrock", "--ids", "Q01"])
+    run_eval.main(["--pipeline", "fingraph", "--provider", "bedrock", "--ids", "Q01", "--prompt", "draft_v2"])
+
+    assert calls == ["Q01", "Q01"]
+    assert read(results)[0]["prompt_version"] == "draft_v1"
+    assert read(results.with_name("fingraph_bedrock_draft_v2.jsonl"))[0]["prompt_version"] == "draft_v2"
+
+
+def test_baseline_rejects_other_prompt(results):
+    with pytest.raises(SystemExit):
+        run_eval.main(["--pipeline", "baseline", "--provider", "bedrock", "--prompt", "draft_v2"])

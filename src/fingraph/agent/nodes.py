@@ -46,6 +46,8 @@ class Deps:
     analysts: dict[str, AnalystProfile]
     retrieve_chunks: ChunkRetriever
     retrieve_kg: KGRetriever
+    # 서비스 기본값. 평가(eval/run_eval.py)는 기존 결과 재현을 위해 draft_v1을 명시한다.
+    # Step KG 조립·관계 검증·문장별 인용 검증은 draft_v2에만 적용하고 draft_v1은 머지 전 동작을 유지한다.
     prompt_version: str = "draft_v2"
     estimates_enabled: bool = field(default_factory=estimates_enabled)
 
@@ -234,7 +236,8 @@ def verify_node(state: DraftState, deps: Deps) -> DraftState:
     )  # fmt: skip
     errors = verify(state["output"], ctx)
     errors.extend(state.get("quote_errors", []))
-    errors.extend(check_kg_relations(state["output"].step, f"KR:{state['stock_code']}", state["kg_paths"]))
+    if deps.prompt_version == "draft_v2":
+        errors.extend(check_kg_relations(state["output"].step, f"KR:{state['stock_code']}", state["kg_paths"]))
     return {"attempt_errors": [*state["attempt_errors"], errors]}
 
 
@@ -256,8 +259,10 @@ def render(state: DraftState, deps: Deps) -> DraftState:
         c.doc_id: SourceDoc(c.doc_id, c.doc_name or c.doc_id, c.doc_date, c.is_synthetic) for c in state["chunks"]
     }
     # 검증과 재시도는 모델 원문에 적용한다. 저장·표시할 Step은 마지막에 한 번만 조립한다.
-    step = render_step(state["output"].step, f"KR:{state['stock_code']}", state["kg_paths"])
-    output = state["output"].model_copy(update={"step": step})
+    output = state["output"]
+    if deps.prompt_version == "draft_v2":
+        step = render_step(output.step, f"KR:{state['stock_code']}", state["kg_paths"])
+        output = output.model_copy(update={"step": step})
     md = render_report(state["company_name"], state["stock_code"], state["rows"], state["fy"], state["q"],
                        output, state["profile"].disclaimer, sources, warning,
                        comparison=state.get("comparison"))  # fmt: skip

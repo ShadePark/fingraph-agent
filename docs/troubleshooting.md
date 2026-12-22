@@ -61,3 +61,9 @@
 - 원인: 공시 표는 숫자에 단위를 붙이지 않고 표 머리에 "단위 : 백만원"으로 한 번만 쓴다. 추출기는 단위가 붙은 숫자만 허용 값에 넣었다(SPEC 7은 주입 청크 원문의 숫자를 허용 값으로 정의).
 - 해결: 청크에 단위 선언이 있으면 천 단위 쉼표가 있는 숫자를 그 단위로 환산해 허용 값에 넣는다(전화번호·연도 제외). 표 머리가 "단위 : 백만원, %"면 증감율 열의 소수(547.3 등)도 %로 허용한다(재실행에서 "+547.3%" 남음을 보고 추가). 같은 스모크의 Baseline Q20 "maxTokens 1500에서 잘림"은 Baseline 출력 상한을 3000으로 분리. 실패 사례 테스트 추가 (이 기록과 같은 커밋).
 - 결과: tests/test_verify.py 31 passed(단위 선언이 없으면 계속 불허 테스트 포함). 스모크 재실행 결과는 다음 기록·커밋에 남김.
+
+### 2026-12-22 feat/knowledge 머지 후 draft_v1 평가가 재현되지 않음 (Phase 4)
+- 문제: 머지(be90c59) 리뷰에서 `Deps.prompt_version` 기본값이 draft_v2로 바뀌어 `eval/run_eval.py`가 v2로 실행되고, Step KG 조립(`render_step`)·관계 검증(`check_kg_relations`)이 draft_v1에도 적용됨을 확인. v1 회귀 테스트에서 관계 검증 때문에 ('pass', 1)이 아니라 ('warning', 3)으로 끝났다.
+- 원인: 새 Step·관계 로직이 프롬프트 버전과 관계없이 verify_node·render에 들어갔고, run_eval이 프롬프트를 지정하지 않고 Deps 기본값에 기댔다.
+- 해결: 두 로직을 draft_v2에만 적용, run_eval은 `--prompt`(기본 draft_v1)를 받고 v2 결과는 `{pipeline}_{model}_draft_v2.jsonl`로 분리. 서비스 기본값은 draft_v2 유지 (이 기록과 같은 커밋).
+- 결과: 저장된 draft_v1 평가 40건(fingraph_bedrock·qwen)을 머지 후 코드로 다시 렌더링 40/40, 마지막 시도 Verifier 오류 40/40 일치. v1 회귀 테스트 1건·run_eval 테스트 2건 추가.

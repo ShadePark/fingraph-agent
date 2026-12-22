@@ -35,6 +35,10 @@ Pipeline = Literal["fingraph", "baseline"]
 Provider = Literal["bedrock", "ollama"]
 KST = timezone(timedelta(hours=9))
 MODEL_NAMES = {"bedrock": "bedrock", "ollama": "qwen"}
+# 기존 평가 결과(eval/results/{pipeline}_{model}.jsonl)는 draft_v1로 만들었다. 서비스 기본값(Deps)은 draft_v2이므로
+# 평가는 프롬프트를 명시하고, draft_v1이 아닌 결과는 {pipeline}_{model}_{prompt}.jsonl로 따로 저장한다.
+EVAL_PROMPT = "draft_v1"
+PROMPTS = ("draft_v1", "draft_v2")
 
 
 class Question(BaseModel):
@@ -68,7 +72,7 @@ def _no_kg(canonical_id: str, as_of: date, limit: int) -> list[KGPath]:
     raise RuntimeError("Baseline에서는 KG를 조회할 수 없습니다")
 
 
-def _evaluate(item: Question, pipeline: Pipeline, provider: Provider) -> dict[str, Any]:
+def _evaluate(item: Question, pipeline: Pipeline, provider: Provider, prompt: str = EVAL_PROMPT) -> dict[str, Any]:
     # 문항별 연결을 닫을 때 성공은 커밋하고 예외는 롤백한다.
     with ExitStack() as stack:
         conn = stack.enter_context(psycopg.connect(**db_params()))
@@ -84,6 +88,7 @@ def _evaluate(item: Question, pipeline: Pipeline, provider: Provider) -> dict[st
             analysts=load_analysts(),
             retrieve_chunks=VectorSearch(conn, OllamaEmbedder()),
             retrieve_kg=kg,
+            prompt_version=prompt,
             estimates_enabled=False,  # 실행 환경의 플래그와 무관하게 기존 평가 입력·출력 고정
         )
         run = run_draft if pipeline == "fingraph" else run_baseline
@@ -139,9 +144,9 @@ def _safe_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {message[:240]}"
 
 
-def _record(item: Question, pipeline: Pipeline, provider: Provider) -> dict[str, Any]:
+def _record(item: Question, pipeline: Pipeline, provider: Provider, prompt: str = EVAL_PROMPT) -> dict[str, Any]:
     try:
-        data = _evaluate(item, pipeline, provider)
+        data = _evaluate(item, pipeline, provider, prompt)
     except Exception as exc:
         fields = (
             "pipeline provider model_id prompt_version as_of draft_id output_json output_md "
@@ -173,13 +178,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pipeline", required=True, choices=["fingraph", "baseline"])
     parser.add_argument("--provider", required=True, choices=MODEL_NAMES)
     parser.add_argument("--ids", help="실행할 문항 ID 목록 (예: Q01,Q02). 생략하면 전체")
+    parser.add_argument("--prompt", choices=PROMPTS, default=EVAL_PROMPT, help="FinGraph 프롬프트 (기본 draft_v1)")
     args = parser.parse_args(argv)
+    if args.pipeline == "baseline" and args.prompt != EVAL_PROMPT:
+        parser.error("--prompt는 fingraph에만 쓴다 (Baseline은 baseline_v1 고정)")
     try:
         items = _questions(GOLD, args.ids)
     except ValueError as exc:
         parser.error(_safe_error(exc))
 
-    path = RESULTS_DIR / f"{args.pipeline}_{MODEL_NAMES[args.provider]}.jsonl"
+    suffix = "" if args.prompt == EVAL_PROMPT else f"_{args.prompt}"
+    path = RESULTS_DIR / f"{args.pipeline}_{MODEL_NAMES[args.provider]}{suffix}.jsonl"
     if path.exists():
         _drop_broken_tail(path)
     previous = load_results(path) if path.exists() else {}
@@ -197,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
             if out.read(1) != b"\n":
                 out.write(b"\n")
         for item in pending:
-            record = _record(item, args.pipeline, args.provider)
+            record = _record(item, args.pipeline, args.provider, args.prompt)
             line = json.dumps(record, ensure_ascii=False, allow_nan=False)
             out.write((line + "\n").encode("utf-8"))
             out.flush()

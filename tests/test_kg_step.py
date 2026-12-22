@@ -163,3 +163,30 @@ def test_graph_checks_model_before_render_and_saves_full_evidence(path, monkeypa
     assert (
         record["output_md"].index("**Step:**") < record["output_md"].index(TAG) < record["output_md"].index("### 분기")
     )
+
+
+def test_draft_v1_keeps_model_step_and_skips_kg_relation_check_for_eval_reproduction(path, monkeypatch):
+    # 기존 평가(draft_v1) 재현: v1은 Step 조립·관계 검증 전과 같은 출력·재생성 횟수를 낸다. 공시 20261028800036, Q20.
+    row = QuarterRow(
+        fiscal_year=2026, quarter=3, available_at=AS_OF, status="P", basis="CFS", rcept_no="20261028800036",
+        revenue=None, op_income=None, net_income_ctl=None,
+    )  # fmt: skip
+    monkeypatch.setattr(nodes, "get_company", Mock(return_value=("00164779", A)))
+    monkeypatch.setattr(nodes, "get_quarterly", Mock(return_value=[row]))
+    monkeypatch.setattr(nodes, "get_disclosures", Mock(return_value={row.rcept_no: ("공시", AS_OF)}))
+    save = Mock(return_value="mock")
+    monkeypatch.setattr(nodes, "insert_draft", save)
+    raw = {"signal": "실적 발표.", "key": "공시 참고.", "key_source_ids": [row.rcept_no], "step": BAD, "context": []}
+    llm = Mock()
+    llm.generate.return_value = Mock(parsed_json=raw, model_id="mock")
+    conn = Mock()
+    conn.execute.side_effect = lambda sql, params: Mock(fetchall=lambda: []) if "name FROM" in sql else []
+    deps = nodes.Deps(
+        conn, llm, load_analysts(), Mock(return_value=[]), Mock(return_value=[path]),
+        prompt_version="draft_v1", estimates_enabled=False,
+    )  # fmt: skip
+    state = run_draft(deps, "memory", "000660", 2026, 3, AS_OF)
+    assert (state["report"].final_status, state["report"].attempts) == ("pass", 1)
+    assert state["output"].step == BAD
+    assert TAG not in state["output_md"]
+    assert save.call_args.args[1]["prompt_version"] == "draft_v1"

@@ -81,7 +81,7 @@
 - 결과: `GET /drafts` 2.09초 → 0.08초, `GET /drafts/{id}/evidence` 2.07초 → 0.04초.
 
 ### 2026-12-23 draft_v3 Q16 IR 인용이 세 번 모두 "연속된 quote" 오류 (Phase 5)
-- 문제: draft_v3 평가 Q16(SK하이닉스 4Q25)이 세 번의 시도 모두 "지정한 청크 본문에서 연속된 quote" 오류로 Key를 잃고 "공시에서 원인 확인 불가"가 됐다.
-- 원인: IR 청크 940의 한 항목이 PDF 기호 글꼴 화살표 글머리표 U+F0D8(사용자 정의 영역, 화면에 안 보임)로 시작했다. 모델 quote에는 이 문자가 빠져 본문의 연속 구절이 되지 못했다. 적재기의 `_BULLET`은 `•·▪➢-`만 지웠다. `fingraph_v3` IR 청크 중 U+F0D8이 든 것은 3개였고, 같은 quote는 두 항목에 걸쳐 있기도 했다.
+- 문제: draft_v3 평가 Q16(삼성전자 3Q26)이 세 번의 시도 모두 "지정한 청크 본문에서 연속된 quote" 오류로 Key를 잃고 "공시에서 원인 확인 불가"가 됐다.
+- 원인: IR 청크 940(삼성전자 3Q26 IR발표자료 p.7)의 한 항목이 PDF 기호 글꼴 화살표 글머리표 U+F0D8(사용자 정의 영역, 화면에 안 보임)로 시작했다. 모델 quote에는 이 문자가 빠져 본문의 연속 구절이 되지 못했다. 적재기의 `_BULLET`은 `•·▪➢-`만 지웠다. `fingraph_v3` IR 청크 중 U+F0D8이 든 것은 3개였고, 같은 quote는 두 항목에 걸쳐 있기도 했다.
 - 해결: `src/fingraph/ingest/ir_chunks.py`의 `_BULLET`에 U+F000~F0FF와 흔한 도형 글머리표를 넣고, 여러 항목을 잇는 IR 인용은 draft_v3_1에서 인용 오류로 막았다(docs/draft_v3_1_rules.md 3·4장, 이 커밋). `fingraph_v3`은 보존하고 `fingraph_v3_1`에 다시 적재한다.
 - 결과: 단위 테스트(U+F0D8 제거, 항목 경계 인용 차단) 통과, unit 436 passed, integration 26 passed. 평가 결과는 미측정.

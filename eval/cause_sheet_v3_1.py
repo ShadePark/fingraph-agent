@@ -11,6 +11,7 @@
 
 import argparse
 import html
+import re
 from pathlib import Path
 
 import psycopg
@@ -29,6 +30,7 @@ OUT = Path("eval/tags/cause_review_v3_1.html")
 AROUND = 300  # 인용 앞뒤로 보일 원문 글자 수
 HEADING_MAX = 30  # 이 길이 이하의 줄을 섹션 제목 후보로 본다
 HEADINGS = 3
+_LETTERS = re.compile(r"[가-힣A-Za-z]")
 FIELDS = ("원인 맞음(1/0)", "사업부 설명을 전사 원인으로 씀(1/0)", "원문에 없는 원인(1/0)", "메모")
 
 
@@ -58,7 +60,14 @@ def _marked(body: str, span: tuple[int, int]) -> str:
 
 def _headings(body: str, a: int) -> list[str]:
     lines = [ln.strip() for ln in body[:a].splitlines() if ln.strip()]
-    short = [ln for ln in lines[:-1] if len(ln) <= HEADING_MAX and not ln.endswith("다.")]
+    short = [
+        ln
+        for ln in lines[:-1]
+        if len(ln) <= HEADING_MAX
+        and not ln.endswith("다.")
+        and not ln.startswith("(단위")
+        and len(_LETTERS.findall(ln)) >= 2  # 숫자·단위만 있는 표 줄은 제목이 아니다
+    ]
     return short[-HEADINGS:]
 
 

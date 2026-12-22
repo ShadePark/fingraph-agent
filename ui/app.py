@@ -276,7 +276,8 @@ def _render_saved_errors(draft: DraftResponse) -> None:
     if rows:
         st.markdown("**시도별 검증 기록** (처음 쓴 문장 → 잡은 이유 → 최종 문장)")
         st.caption(
-            "'근거를 찾지 못해 제외'된 문장은 최종 초안에 없는 문장입니다. 최종 초안 내용은 위 리포트 초안을 보세요."
+            "'근거를 찾지 못해 제외'는 그 항목에서 빠졌다는 뜻입니다. 같은 문장이 다른 항목에 남았으면 ③에 위치를, "
+            "없으면 '최종 초안에 없음'을 적습니다. 최종 초안 내용은 위 리포트 초안을 보세요."
         )
         for row in rows:
             st.markdown(attempt_row_html(row), unsafe_allow_html=True)

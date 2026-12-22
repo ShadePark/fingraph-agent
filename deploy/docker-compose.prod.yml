@@ -1,0 +1,63 @@
+# 운영용 Docker Compose override (EC2 t3.medium + 스왑 4GB, 임베딩 Ollama bge-m3 + 생성 Bedrock + Neo4j Aura)
+# 실행: docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml up -d --build
+#
+# 설계 원칙:
+# - 기존 docker-compose.yml을 수정하지 않고 override로만 운영 설정을 덮어쓴다.
+# - EC2의 Ollama는 기본 compose대로 bge-m3 임베딩 전용만 받고(Qwen은 받지 않음), 초안 생성은 Bedrock만 사용한다.
+# - AWS 키는 .env에 두지 않고 EC2 IAM 역할(IMDSv2 hop limit=2)에서 자동으로 받는다.
+# - 외부는 Streamlit(80:8501)만 열고, 8501·8000·5432는 외부에 노출하지 않는다.
+
+services:
+  postgres:
+    restart: unless-stopped
+
+  ollama:
+    restart: unless-stopped
+
+  api:
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama-pull:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER:?.env에 POSTGRES_USER 필요}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?.env에 POSTGRES_PASSWORD 필요}
+      POSTGRES_DB: ${POSTGRES_DB:?.env에 POSTGRES_DB 필요}
+      # VectorSearch(conn, OllamaEmbedder()) 질의 임베딩용 bge-m3 Ollama 연결 (생성은 configs/app.yaml의 bedrock)
+      OLLAMA_HOST: http://ollama:11434
+      # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY는 넣지 않는다(EC2 IAM 역할 사용).
+      AWS_REGION: ${AWS_REGION:?.env에 AWS_REGION 필요}
+      DEMO_ACCESS_CODE: ${DEMO_ACCESS_CODE:?.env에 DEMO_ACCESS_CODE 필요}
+      USE_MOCK: "false"
+      NEO4J_URI: ${NEO4J_URI:-}
+      NEO4J_USERNAME: ${NEO4J_USERNAME:-}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-}
+    ports: !override
+      - "127.0.0.1:8000:8000"   # EC2 내부 헬스체크 전용. 보안그룹에서 8000은 열지 않는다
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  ui:
+    build: .
+    restart: unless-stopped
+    command:
+      - streamlit
+      - run
+      - ui/app.py
+      - --server.port=8501
+      - --server.address=0.0.0.0
+      - --server.headless=true
+    environment:
+      API_BASE_URL: http://api:8000
+    ports:
+      - "80:8501"               # 보안그룹에서는 80만 공개하고 8501은 열지 않는다
+    depends_on:
+      api:
+        condition: service_healthy

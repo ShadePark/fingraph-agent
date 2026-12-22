@@ -156,7 +156,11 @@ def test_key_may_cite_the_quarter_filing_and_retrieval_is_saved(db):
                                 "doc_name": "테스트 메모", "doc_date": "2026-10-20", "corp_code": CORP,
                                 "is_synthetic": True}]  # fmt: skip
     assert saved["kg_paths"] == [["KR:000660", "SUPPLIES_TO", "EXT:CUSTOMER_A",
-                                  "EXT:CUSTOMER_A", "SUPPLIES_TO", "EXT:CUSTOMER_B"]]  # fmt: skip
+                                  "EXT:CUSTOMER_A", "SUPPLIES_TO", "EXT:CUSTOMER_B", True]]  # fmt: skip
+    assert saved["kg_evidence"][0]["edges"][0] == {
+        "source": "KR:000660", "relation": "SUPPLIES_TO", "target": "EXT:CUSTOMER_A",
+        "source_doc": "SYN_memo_test.md", "source_date": "2026-10-20", "evidence": "테스트 관계", "is_synthetic": True,
+    }  # fmt: skip
     assert "20261028800036" in saved["filings"]
 
 

@@ -93,11 +93,12 @@ def table_mismatches(md: str, gold: dict[str, Any]) -> list[str]:
         if got is None or len(got) < len(cells):
             out.append(f"표 {row} 행 없음")
             continue
-        out += [
-            f"표 {row}[{i}] {g!r}≠{w!r}"
-            for i, (w, g) in enumerate(zip(cells, got, strict=False))
-            if _norm(w) != _norm(g)
-        ]
+        for i, (w, g) in enumerate(zip(cells, got, strict=False)):
+            got_norm = _norm(g)
+            if row == "opm" and i < 3:  # 머리에 (%)가 있어 값 칸의 % 표기는 차이가 아니다
+                got_norm = got_norm.removesuffix("%")
+            if _norm(w) != got_norm:
+                out.append(f"표 {row}[{i}] {g!r}≠{w!r}")
     return out
 
 

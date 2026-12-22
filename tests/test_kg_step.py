@@ -138,7 +138,7 @@ def test_graph_checks_model_before_render_and_saves_full_evidence(path, monkeypa
     good = Mock(parsed_json={**raw, "step": "수주 흐름 확인 필요."}, model_id="mock")
     llm.generate.side_effect = [bad, good] if corrected else [bad] * 3
     conn = Mock()
-    conn.execute.return_value = []
+    conn.execute.side_effect = lambda sql, params: Mock(fetchall=lambda: []) if "name FROM" in sql else []
     deps = nodes.Deps(
         conn, llm, load_analysts(), Mock(return_value=[]), Mock(return_value=[path]), estimates_enabled=False
     )

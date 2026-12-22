@@ -202,8 +202,14 @@ def ingest_disclosures(conn: psycopg.Connection, client: DartClient, embed: Olla
     ).fetchall()
     count = 0
     for receipt, name, filed, corp_code in rows:
-        chunks = dart_chunks(receipt, name, filed, corp_code, client.document_html(receipt))
-        count += replace_chunks(conn, chunks, embed)
+        try:
+            chunks = dart_chunks(receipt, name, filed, corp_code, client.document_html(receipt))
+            count += replace_chunks(conn, chunks, embed)
+        except Exception as e:  # 문서마다 따로 커밋되므로 어디서 멈췄는지 남기고 그대로 올린다
+            raise RuntimeError(
+                f"{receipt}: 청크 적재 실패({type(e).__name__}: {e}). "
+                f"앞 문서 {count}개 청크는 커밋됨, 같은 명령으로 재실행"
+            ) from e
     return count
 
 

@@ -12,11 +12,14 @@ from typing import Any
 from psycopg.types.json import Jsonb
 
 from fingraph.agent import nodes
-from fingraph.agent.nodes import MAX_TOKENS, Deps, load_prompt
+from fingraph.agent.nodes import Deps, load_prompt
 from fingraph.db.repo import get_quarterly, insert_draft
 from fingraph.render.report import quarter_label
 
 PROMPT_VERSION = "baseline_v1"
+# Baseline은 실적표를 포함한 보고서 전체를 쓴다. 1500에서는 잘렸다(평가 스모크 Q20 Bedrock "maxTokens 1500에서 잘림").
+# Qwen num_ctx 8192 기준: 입력(청크 6개×600자 + 양식) 약 3천 토큰 + 출력 3천.
+MAX_TOKENS = 3000
 _FENCE = re.compile(r"^```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.S)
 
 

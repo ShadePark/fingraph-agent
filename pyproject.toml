@@ -18,6 +18,7 @@ dependencies = [
     "streamlit",
     "langgraph",
     "neo4j",
+    "certifi",
 ]
 
 [project.optional-dependencies]

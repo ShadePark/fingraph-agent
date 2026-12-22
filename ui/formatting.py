@@ -1,6 +1,7 @@
 """Streamlit 화면용 순수 포맷·파싱 헬퍼.
 
-수치를 계산하거나 변형하지 않고, 서버가 준 output_md와 VerifierReport를 그대로 표시용 구조로 정리한다.
+수치를 계산하거나 변형하지 않고, 서버가 준 output_md·VerifierReport·근거(RetrievedChunk·KGPath)를
+그대로 표시용 구조로 정리한다.
 """
 
 import html
@@ -8,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 
-from fingraph.schemas import DraftResponse, VerifierReport
+from fingraph.schemas import DraftResponse, KGPath, RetrievedChunk, VerifierReport
 
 MOCK_MARKER = "[MOCK]"
 SYNTHETIC_PREFIX = "SYN_"
@@ -18,6 +19,13 @@ CONTEXT_HEADING = "### 밸류체인 영향 및 주요 맥락"
 WARNING_PREFIX = "Verifier 경고"
 RECENT_QUARTER_COUNT = 4
 MAX_ANALYST_EDIT_LENGTH = 2000
+MAX_REGENERATIONS = 2
+
+_SOURCE_TYPE_LABELS: dict[str, str] = {
+    "dart": "공시",
+    "concall": "컨콜",
+    "memo": "메모",
+}
 
 
 @dataclass(frozen=True)
@@ -32,11 +40,15 @@ class ReportSections:
 
 @dataclass(frozen=True)
 class VerifierBadge:
-    """Verifier 상태 배지와 사유 목록."""
+    """Verifier 상태 배지, 재생성 횟수, 사유 목록."""
 
     status: str  # "pass" | "warning" | "none"
     label: str
     badge_html: str
+    regenerations: int
+    attempts: int
+    detected: int
+    corrected: int
     summary: str
     reasons: tuple[str, ...]
 
@@ -58,6 +70,15 @@ def is_synthetic_source(source_id: str) -> bool:
     return normalized.upper().startswith(SYNTHETIC_PREFIX) or SYNTHETIC_LABEL in normalized
 
 
+def _synthetic_badge_html() -> str:
+    return (
+        '<span class="synthetic-badge" '
+        'style="display:inline-block;padding:1px 6px;margin-left:4px;'
+        "border-radius:4px;background:#e0e7ff;color:#3730a3;"
+        'font-size:0.8em;font-weight:600;">가상</span>'
+    )
+
+
 def format_source_badges_html(source_ids: Sequence[str]) -> str:
     """출처 ID 배지를 만든다. 가상 메모 출처에는 '가상' 배지를 붙인다."""
     parts: list[str] = []
@@ -71,13 +92,72 @@ def format_source_badges_html(source_ids: Sequence[str]) -> str:
         )
         parts.append(chip)
         if is_synthetic_source(source_id):
-            parts.append(
-                '<span class="synthetic-badge" '
-                'style="display:inline-block;padding:1px 6px;margin-left:4px;'
-                "border-radius:4px;background:#e0e7ff;color:#3730a3;"
-                'font-size:0.8em;font-weight:600;">가상</span>'
-            )
+            parts.append(_synthetic_badge_html())
     return "".join(parts)
+
+
+def format_chunk_card_html(chunk: RetrievedChunk) -> str:
+    """RetrievedChunk 1건을 HTML 카드 문자열로 정리한다(is_synthetic이면 '가상' 배지 포함)."""
+    type_label = _SOURCE_TYPE_LABELS.get(chunk.source_type, chunk.source_type)
+    title = html.escape(chunk.doc_name or chunk.doc_id)
+    doc_id = html.escape(chunk.doc_id)
+    doc_date = html.escape(chunk.doc_date.isoformat())
+    body = html.escape(chunk.text) if chunk.text else '<span style="color:#6b7280;">(본문 미기재)</span>'
+    syn_badge = _synthetic_badge_html() if (chunk.is_synthetic or is_synthetic_source(chunk.doc_id)) else ""
+    return (
+        '<div class="evidence-chunk-card" '
+        'style="border:1px solid #e5e7eb;border-radius:8px;padding:10px 12px;margin-bottom:8px;">'
+        f'<div style="font-weight:600;margin-bottom:4px;">'
+        f'<span style="display:inline-block;padding:1px 6px;margin-right:6px;border-radius:4px;'
+        f'background:#f3f4f6;color:#111827;font-size:0.8em;">{html.escape(type_label)}</span>'
+        f"{title}{syn_badge}</div>"
+        f'<div style="color:#6b7280;font-size:0.85em;margin-bottom:6px;">'
+        f"문서 ID: {doc_id} · 기준일: {doc_date}</div>"
+        f'<div style="font-size:0.92em;line-height:1.5;">{body}</div>'
+        "</div>"
+    )
+
+
+def format_kg_path_html(path: KGPath) -> str:
+    """KGPath 2-hop 경로 1건을 HTML 카드 문자열로 정리한다."""
+    edge_a, edge_b = path.edges
+    has_synthetic = (
+        edge_a.is_synthetic
+        or edge_b.is_synthetic
+        or is_synthetic_source(edge_a.source_doc)
+        or is_synthetic_source(edge_b.source_doc)
+    )
+    syn_badge = _synthetic_badge_html() if has_synthetic else ""
+    if edge_a.target == edge_b.source:
+        chain = (
+            f"{html.escape(edge_a.source)} ─[{html.escape(edge_a.relation)}]→ "
+            f"{html.escape(edge_a.target)} ─[{html.escape(edge_b.relation)}]→ "
+            f"{html.escape(edge_b.target)}"
+        )
+    else:
+        chain = (
+            f"{html.escape(edge_a.source)} ─[{html.escape(edge_a.relation)}]→ {html.escape(edge_a.target)} / "
+            f"{html.escape(edge_b.source)} ─[{html.escape(edge_b.relation)}]→ {html.escape(edge_b.target)}"
+        )
+
+    detail_parts: list[str] = []
+    for hop, edge in ((1, edge_a), (2, edge_b)):
+        if edge.evidence or edge.source_doc:
+            ev = html.escape(edge.evidence or "미기재")
+            meta_text = f"{edge.source_doc} ({edge.source_date.isoformat()})" if edge.source_doc else ""
+            meta_html = (
+                f' <span style="color:#6b7280;font-size:0.85em;">[{html.escape(meta_text)}]</span>' if meta_text else ""
+            )
+            detail_parts.append(f'<div style="font-size:0.9em;margin-top:4px;">{hop}-hop 근거: {ev}{meta_html}</div>')
+
+    details_html = "".join(detail_parts)
+    return (
+        '<div class="evidence-kg-card" '
+        'style="border:1px solid #e5e7eb;border-radius:8px;padding:10px 12px;margin-bottom:8px;">'
+        f'<div style="font-weight:600;">{chain}{syn_badge}</div>'
+        f"{details_html}"
+        "</div>"
+    )
 
 
 def build_quarter_options(
@@ -161,17 +241,24 @@ def _extract_sources_line(section_md: str) -> str:
 
 
 def format_verifier_badge(report: VerifierReport | None) -> VerifierBadge:
-    """VerifierReport를 통과(초록)/경고(노랑+사유)/해당 없음 배지로 변환한다."""
+    """VerifierReport를 통과(초록)/경고(노랑+사유)/해당 없음 배지와 재생성 횟수로 변환한다."""
     if report is None:
         return VerifierBadge(
             status="none",
             label="해당 없음",
             badge_html=_pill_html("해당 없음", bg="#f3f4f6", fg="#374151", border="#d1d5db", css_class="badge-none"),
+            regenerations=0,
+            attempts=0,
+            detected=0,
+            corrected=0,
             summary="Verifier 미적용 (baseline)",
             reasons=(),
         )
 
-    summary = f"시도 {report.attempts}회 · 탐지 {report.detected}건 · 보정 {report.corrected}건"
+    regenerations = max(0, report.attempts - 1)
+    summary = (
+        f"재생성 {regenerations}회 (총 시도 {report.attempts}회) · 탐지 {report.detected}건 · 보정 {report.corrected}건"
+    )
     reasons = tuple(f"[{err.rule} / {err.field}] '{err.text}' — {err.detail}" for err in report.errors)
 
     if report.final_status == "pass":
@@ -185,6 +272,10 @@ def format_verifier_badge(report: VerifierReport | None) -> VerifierBadge:
                 border="#86efac",
                 css_class="badge-pass",
             ),
+            regenerations=regenerations,
+            attempts=report.attempts,
+            detected=report.detected,
+            corrected=report.corrected,
             summary=summary,
             reasons=reasons,
         )
@@ -199,6 +290,10 @@ def format_verifier_badge(report: VerifierReport | None) -> VerifierBadge:
             border="#fde047",
             css_class="badge-warning",
         ),
+        regenerations=regenerations,
+        attempts=report.attempts,
+        detected=report.detected,
+        corrected=report.corrected,
         summary=summary,
         reasons=reasons,
     )

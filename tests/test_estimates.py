@@ -147,7 +147,7 @@ def test_eval_always_disables_estimates(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
     draft = MockDraftService().list_drafts()[0]
     monkeypatch.setenv(FLAG, "true")
-    for name in ("psycopg", "db_params", "GraphDatabase", "require_env", "make_client", "OllamaEmbedder"):
+    for name in ("psycopg", "db_params", "open_driver", "make_client", "OllamaEmbedder"):
         monkeypatch.setattr(run_eval, name, MagicMock())
     item = run_eval.Question(id="sample", **draft.model_dump())
     run = Mock(

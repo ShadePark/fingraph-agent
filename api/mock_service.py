@@ -8,13 +8,19 @@ import itertools
 import logging
 import re
 import threading
-from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from uuid import UUID
 
 from pydantic import TypeAdapter
 
+from api.service import (
+    DraftEvidence,
+    FeedbackRecord,
+    LiveNotSupportedError,
+    QuotaExceededError,
+    ServiceUnavailableError,
+)
 from fingraph.estimates import comparison_for, estimates_enabled
 from fingraph.ingest.prelim_parser import parse_prelim
 from fingraph.render.report import add_estimate_column, estimate_disclaimer
@@ -55,26 +61,8 @@ def _with_estimate(draft: DraftResponse) -> DraftResponse:
     return draft.model_copy(update={"output": output, "output_md": md})
 
 
-class MockDataUnavailableError(RuntimeError):
+class MockDataUnavailableError(ServiceUnavailableError):
     """mock 데이터 파일을 찾을 수 없거나 읽을 수 없을 때 발생한다."""
-
-
-class QuotaExceededError(RuntimeError):
-    """일일 실시간 생성 호출 상한에 도달했을 때 발생한다."""
-
-
-@dataclass(frozen=True)
-class FeedbackRecord:
-    """인메모리 검수 피드백 로그. model_id·prompt_version은 drafts에서 조회해 기록한다."""
-
-    id: int
-    draft_id: UUID
-    model_id: str
-    prompt_version: str
-    is_approved: bool
-    error_type: str | None
-    analyst_edit: str | None
-    created_at: datetime
 
 
 class MockDraftService:
@@ -148,6 +136,24 @@ class MockDraftService:
             updated = current + 1
             self._daily_quota[day] = updated
             return updated
+
+    def generate_live_draft(
+        self,
+        analyst_id: str,
+        stock_code: str,
+        fy: int,
+        q: int,
+        as_of: date | None,
+        daily_cap: int,
+    ) -> DraftResponse:
+        if not self.has_live_quota(daily_cap):
+            raise QuotaExceededError("오늘 실시간 생성 호출 상한에 도달했습니다.")
+        raise LiveNotSupportedError("USE_MOCK=true 모드에서는 실시간 생성 파이프라인을 실행할 수 없습니다.")
+
+    def get_evidence(self, draft_id: UUID) -> DraftEvidence | None:
+        if self.get_draft(draft_id) is None:
+            return None
+        return DraftEvidence()
 
     def record_feedback(self, req: FeedbackRequest) -> FeedbackRecord:
         draft = self.get_draft(req.draft_id)

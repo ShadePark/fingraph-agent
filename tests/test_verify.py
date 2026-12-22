@@ -199,3 +199,46 @@ def test_explicit_sign_must_match_sql_change_but_unsigned_wording_passes(sk_ctx)
 
     assert verify(ok, sk_ctx) == []
     assert [(e.rule, e.text) for e in verify(flipped, sk_ctx)] == [("number", "-37.6%")]
+
+
+# --- 평가 스모크(Q06, Bedrock)에서 나온 오탐: 흑전 지표와 같은 문장의 다른 지표 % 를 전환 오류로 잡음
+def test_percent_belongs_to_nearest_preceding_metric_not_to_turnaround_metric(turnaround_ctx):
+    # 매출 YoY +32.8% = (164,901백만원 − 124,198,201,773원) / 124,198,201,773원
+    # 영업이익은 흑전 (20250515001610 → 20260508900769)
+    out = draft(
+        signal="1Q26P 매출액 165십억원(YoY +32.8%), 영업이익 11십억원(YoY 흑자전환)을 기록했다.",
+        key="영업이익은 전년동기 대비 흑자전환했고 영업이익률은 6.5%였다.",
+    )
+
+    assert verify(out, turnaround_ctx) == []
+
+
+# --- 평가 스모크(Q20, Bedrock): 공시 표 숫자는 단위 없이 쓰이고 단위는 표 머리에만 있어 허용 값에서 빠짐
+SK_TABLE_CHUNK = (  # chunk 254 원문 일부 (20261028800036, 단위 : 백만원)
+    "1. 연결실적내용 | 단위 : 백만원, %\n"
+    "영업이익 | 당해실적 | 83,333,818 | 60,542,608 | 37.6 | - | 11,383,390 | 632.1 | -\n"
+    "누계실적 | 181,486,709 | - | - | - | 28,036,745 | 547.3 | -"
+)
+
+
+def test_unitless_table_numbers_count_in_the_unit_declared_by_the_chunk(sk_ctx):
+    ctx = VerifyContext(**{**sk_ctx.__dict__, "chunk_texts": (SK_TABLE_CHUNK,)})
+
+    assert verify(draft(key="잠정 공시 기준 누계 영업이익은 181,487십억원이다."), ctx) == []
+
+
+def test_table_numbers_without_unit_declaration_are_not_allowed(sk_ctx):
+    no_unit = SK_TABLE_CHUNK.replace("단위 : 백만원, %", "")
+    ctx = VerifyContext(**{**sk_ctx.__dict__, "chunk_texts": (no_unit,)})
+
+    assert [e.text for e in verify(draft(key="누계 영업이익은 181,487십억원이다."), ctx)] == ["181,487십억원"]
+
+
+def test_unitless_percent_column_counts_when_unit_declaration_includes_percent(sk_ctx):
+    # 같은 청크 254: 누계 영업이익 전년동기대비 547.3 (표 머리 "단위 : 백만원, %")
+    ctx = VerifyContext(**{**sk_ctx.__dict__, "chunk_texts": (SK_TABLE_CHUNK,)})
+    no_percent = VerifyContext(**{**sk_ctx.__dict__, "chunk_texts": (SK_TABLE_CHUNK.replace("백만원, %", "백만원"),)})
+    out = draft(key="누계 영업이익은 181,487십억원(YoY +547.3%)이다.")
+
+    assert verify(out, ctx) == []
+    assert [e.text for e in verify(out, no_percent)] == ["+547.3%"]

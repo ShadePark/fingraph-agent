@@ -7,6 +7,7 @@ RUN pip install --no-cache-dir .
 
 COPY api ./api
 COPY configs ./configs
+COPY ui ./ui
 
 RUN useradd --create-home app
 USER app

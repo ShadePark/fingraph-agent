@@ -32,6 +32,12 @@
 - 해결: 단위와 제목을 포함해 600자 안에 표 행을 배치한다. 동일한 문서는 ID를 유지하며 임베딩을 갱신하고, 과거 초안이 참조하는 본문 변경은 차단한다 (이 기록과 같은 커밋).
 - 결과: 두 공시 금액, 반복 적재 ID, 기존 초안의 근거 보존을 검증했다. 단위 220건과 격리된 fingraph_test 통합 21건 통과.
 
+### 2026-12-21 Aura 접속이 ServiceUnavailable / SSLCertVerificationError로 실패 (Phase 3)
+- 문제: neo4j+s:// 접속이 `ServiceUnavailable: Unable to retrieve routing information`, bolt+s:// 직접 접속은 `[SSLCertVerificationError] Connection Failed`. DNS 조회와 7687 포트 TCP 연결은 정상이었다.
+- 원인: 이 개발 PC의 Windows 인증서 저장소에 Aura 서버 인증서 발급자(SSL Corporation)의 루트가 없어 TLS 검증이 실패했다. certifi CA 묶음으로는 같은 인증서가 검증됐다.
+- 해결: `src/fingraph/db/graph.py` open_driver가 neo4j+s://를 neo4j:// + encrypted + TrustCustomCAs(certifi)로 바꿔 연결한다(검증은 끄지 않음). 해결 커밋 e48fb2d.
+- 결과: Neo4j 5.27-aura 접속, 승인 트리플 6건 적재(노드 9·관계 6, 재적재 후 동일), 실제 2-hop 조회 경로 수가 고정 정답과 20/20 일치.
+
 ### 2026-12-21 평가 재개 시 마지막 결과와 다음 문항이 한 줄에 붙음 (Phase 5)
 - 문제: 개행 없이 끝난 Q01 결과 뒤에 Q02를 기록하자 eval.metrics.load_results가 JSONDecodeError: Extra data로 실패했다.
 - 원인: 기존 파일의 마지막 줄이 개행으로 끝난다고 가정하고 새 JSON을 바로 덧붙였다.
@@ -43,3 +49,15 @@
 - 원인: 테스트 실행 시 `socket.socket.connect`를 일괄 차단해 Windows asyncio 내부 통신용 소켓까지 막았다.
 - 해결: 실행 시 requests·botocore의 전송 함수와 psycopg 접속만 모의 처리했다. DB 연결 실패를 검사하는 기존 테스트에는 OperationalError를 반환했다 (이 기록과 같은 커밋).
 - 결과: 단위 테스트 230건 통과. 통합 테스트 21건은 제외했다.
+
+### 2026-12-21 Verifier가 흑전 지표와 같은 문장의 다른 지표 증감률을 전환 오류로 잡음 (Phase 5)
+- 문제: 평가 스모크 Q06(fingraph_bedrock)에서 "매출액 165십억원(YoY +32.8%), 영업이익 11십억원(YoY 흑자전환)"의 +32.8%(매출 YoY, 실제 +32.77%)와 "영업이익률은 6.5%"가 transition 오류로 잡혀, 맞는 문장을 재생성 2회 후 warning으로 끝냈다(detected 8, corrected 4).
+- 원인: 전환 규칙이 문장 안에 흑전 지표명(영업이익)과 방향어(YoY)가 있으면 그 문장의 모든 %를 그 지표의 증감률로 봤다.
+- 해결: % 숫자를 문장에서 가장 가까운 앞쪽 지표명(매출·영업이익률/OPM·영업이익·순이익)에 붙여 판정하고, 영업이익률은 별도 지표로 본다. 고치기 전 실패 사례를 tests/test_verify.py에 남김 (이 기록과 같은 커밋).
+- 결과: tests/test_verify.py 29 passed(기존 흑전 % 탐지 테스트 유지). 스모크 재실행 결과는 다음 커밋 메시지에 기록.
+
+### 2026-12-21 공시 표의 단위 없는 숫자가 Verifier 허용 값에서 빠져 맞는 누계 실적을 오류로 판정 (Phase 5)
+- 문제: 평가 스모크 Q20(fingraph_bedrock)에서 Key의 "누계 영업이익은 181,487십억원"(주입 청크 254: 누계실적 181,486,709)이 number 오류로 남아 재생성 2회 후 warning(detected 10, corrected 7).
+- 원인: 공시 표는 숫자에 단위를 붙이지 않고 표 머리에 "단위 : 백만원"으로 한 번만 쓴다. 추출기는 단위가 붙은 숫자만 허용 값에 넣었다(SPEC 7은 주입 청크 원문의 숫자를 허용 값으로 정의).
+- 해결: 청크에 단위 선언이 있으면 천 단위 쉼표가 있는 숫자를 그 단위로 환산해 허용 값에 넣는다(전화번호·연도 제외). 표 머리가 "단위 : 백만원, %"면 증감율 열의 소수(547.3 등)도 %로 허용한다(재실행에서 "+547.3%" 남음을 보고 추가). 같은 스모크의 Baseline Q20 "maxTokens 1500에서 잘림"은 Baseline 출력 상한을 3000으로 분리. 실패 사례 테스트 추가 (이 기록과 같은 커밋).
+- 결과: tests/test_verify.py 31 passed(단위 선언이 없으면 계속 불허 테스트 포함). 스모크 재실행 결과는 다음 기록·커밋에 남김.

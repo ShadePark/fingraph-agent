@@ -25,6 +25,7 @@ UNKNOWN_DRAFT_ID = "00000000-0000-4000-8000-000000009999"
 def client(monkeypatch):
     monkeypatch.setattr(main, "load_dotenv", lambda: None)
     for name, value in {
+        "USE_MOCK": "true",
         "POSTGRES_USER": "u",
         "POSTGRES_PASSWORD": "p",
         "POSTGRES_DB": "d",
@@ -209,6 +210,15 @@ def test_new_api_and_ui_modules_do_not_import_db_or_agent():
                 assert mod != "api.mock_service", f"{path.name}이 api.mock_service로 폴백 import함"
 
 
+def test_get_draft_evidence_in_mock_mode_returns_empty_lists_and_404_for_unknown(client):
+    ok_resp = client.get(f"/drafts/{PASS_DRAFT_ID}/evidence")
+    missing_resp = client.get(f"/drafts/{UNKNOWN_DRAFT_ID}/evidence")
+
+    assert ok_resp.status_code == 200
+    assert ok_resp.json() == {"chunks": [], "kg_paths": []}
+    assert missing_resp.status_code == 404
+
+
 def test_mock_service_get_draft_accepts_uuid_object():
     service = MockDraftService()
 
@@ -225,6 +235,7 @@ def test_app_starts_and_health_succeeds_when_mock_file_missing(monkeypatch, tmp_
     monkeypatch.setattr(main, "check_db", lambda params: main.OK)
     monkeypatch.setattr(main, "check_ollama", lambda host, model: main.OK)
     for name, value in {
+        "USE_MOCK": "true",
         "POSTGRES_USER": "u",
         "POSTGRES_PASSWORD": "p",
         "POSTGRES_DB": "d",

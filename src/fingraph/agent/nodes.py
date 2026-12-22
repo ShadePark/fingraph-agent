@@ -125,8 +125,10 @@ def _related_corp_codes(conn: psycopg.Connection, paths: list[KGPath]) -> list[s
 def retrieve_chunks(state: DraftState, deps: Deps) -> DraftState:
     profile, as_of, k = state["profile"], state["as_of"], state["profile"].retrieval.chunks_top_k
     corp_codes = list(dict.fromkeys([state["corp_code"], *_related_corp_codes(deps.conn, state["kg_paths"])]))
-    query = (f"{state['company_name']} {state['fy']}년 {state['q']}분기 실적 배경과 "
-             f"{', '.join(profile.focus_kpis)} 동인")  # fmt: skip
+    # Baseline과 같은 청크를 쓴다(SPEC 9.2). 키워드형 질의가 당기 잠정실적의 영업이익 행 청크까지 가져왔다
+    # (평가 스모크 Q20 실측: 문장형 "…실적 배경과 …동인"은 제목 청크만, 키워드형은 표 청크도 상위 6개에 듦).
+    label = f"{state['q']}Q{state['fy'] % 100:02d}"
+    query = f"{state['company_name']} {label} 실적 매출액 영업이익 순이익 영업이익률 {' '.join(profile.focus_kpis)}"
     chunks = deps.retrieve_chunks(query, corp_codes, as_of, k)
     late = [c.doc_id for c in chunks if c.doc_date > as_of]
     if late:  # 불변식 2
@@ -139,12 +141,25 @@ def retrieve_chunks(state: DraftState, deps: Deps) -> DraftState:
     return {"chunks": trimmed, "query": query}
 
 
-def _fmt_paths(paths: list[KGPath]) -> str:
+def _kg_names(conn: psycopg.Connection, paths: list[KGPath]) -> dict[str, str]:
+    """KR:종목코드 → 회사명(companies). 모델이 ID 대신 회사명으로 쓰도록 프롬프트에 함께 보여준다."""
+    codes = sorted({m[1] for p in paths for e in p.edges for cid in (e.source, e.target) if (m := _KR_ID.match(cid))})
+    if not codes:
+        return {}
+    rows = conn.execute("SELECT stock_code, name FROM companies WHERE stock_code = ANY(%s)", (codes,)).fetchall()
+    return {f"KR:{code}": name for code, name in rows}
+
+
+def _fmt_paths(paths: list[KGPath], names: dict[str, str]) -> str:
+    def label(cid: str) -> str:
+        return f"{names[cid]}({cid})" if cid in names else cid
+
     lines = []
     for p in paths:
         a, b = p.edges
         mark = " (가상)" if a.is_synthetic or b.is_synthetic else ""
-        lines.append(f"- {a.source} -{a.relation}-> {a.target} / {b.source} -{b.relation}-> {b.target}{mark}"
+        lines.append(f"- {label(a.source)} -{a.relation}-> {label(a.target)} / "
+                     f"{label(b.source)} -{b.relation}-> {label(b.target)}{mark}"
                      f" | 근거: {_one_line(a.evidence)} / {_one_line(b.evidence)}")  # fmt: skip
     return "\n".join(lines) or "(없음)"
 
@@ -175,7 +190,8 @@ def _prompts(state: DraftState, deps: Deps) -> tuple[str, str]:
         company_name=state["company_name"], stock_code=state["stock_code"],
         quarter_label=quarter_label(state["fy"], state["q"], _cur(state)), as_of=state["as_of"].isoformat(),
         table=render_table(state["rows"], state["fy"], state["q"]), filings=_fmt_filings(state["filings"]),
-        kg_paths=_fmt_paths(state["kg_paths"]), chunks=_fmt_chunks(state["chunks"]), retry_errors=retry,
+        kg_paths=_fmt_paths(state["kg_paths"], _kg_names(deps.conn, state["kg_paths"])),
+        chunks=_fmt_chunks(state["chunks"]), retry_errors=retry,
     )  # fmt: skip
     return system, user
 
@@ -239,14 +255,20 @@ def render(state: DraftState, deps: Deps) -> DraftState:
 
 
 def _retrieval_record(state: DraftState) -> dict[str, Any]:
-    """평가(SPEC 9.3 출처 일치·2-hop 반영) 판정용으로 이번 실행에 주입한 자료를 남긴다."""
+    """평가(SPEC 9.3 출처 일치·2-hop 반영)와 근거 화면용으로 이번 실행에 주입한 자료를 남긴다.
+
+    - chunks: 청크 메타데이터(본문은 chunks 테이블에서 chunk_id로 다시 읽는다)
+    - kg_paths: [source, rel, target, source, rel, target, is_synthetic] (평가용. 마지막 값: 관계 중 가상 포함)
+    - kg_evidence: 경로별 관계 2개 전체(근거 문장·출처 문서·날짜·가상 여부)
+    """
+    paths = state["kg_paths"]
     return {
         "query": state["query"],
         "filings": sorted(state["filings"]),
         "chunks": [c.model_dump(mode="json", exclude={"text"}) for c in state["chunks"]],
-        "kg_paths": [[p.edges[0].source, p.edges[0].relation, p.edges[0].target,
-                      p.edges[1].source, p.edges[1].relation, p.edges[1].target] for p in state["kg_paths"]],
-        "kg_evidence": [p.model_dump(mode="json") for p in state["kg_paths"]],
+        "kg_paths": [[*(x for e in p.edges for x in (e.source, e.relation, e.target)),
+                      any(e.is_synthetic for e in p.edges)] for p in paths],
+        "kg_evidence": [p.model_dump(mode="json") for p in paths],
     }  # fmt: skip
 
 

@@ -7,17 +7,27 @@ from decimal import Decimal
 from fingraph.estimates import EstimateComparison
 from fingraph.metrics import ChangeKind, compare, opm, opm_change_pp
 from fingraph.schemas import DraftOutput, QuarterRow, VerifierError, VerifierReport
-from fingraph.verify.numbers import ExtractedNumber, Kind, extract_numbers
+from fingraph.verify.numbers import ExtractedNumber, Kind, extract_numbers, normalize
+from fingraph.verify.whitelist import mask
 
 FIELDS = ("revenue", "op_income", "net_income_ctl")
 NON_PCT = (ChangeKind.TURN_PROFIT, ChangeKind.TURN_LOSS, ChangeKind.CONT_LOSS)
-METRIC_WORDS = {
-    "revenue": re.compile(r"매출"),
-    "op_income": re.compile(r"영업이익(?!률)"),
-    "net_income_ctl": re.compile(r"순이익"),
+# % 숫자는 문장에서 가장 가까운 앞쪽 지표명에 붙인다. 영업이익률·OPM은 영업이익과 다른 지표다.
+_METRIC = re.compile(r"영업이익률|OPM|영업이익|매출|순이익")
+_METRIC_FIELD = {
+    "매출": "revenue",
+    "영업이익": "op_income",
+    "순이익": "net_income_ctl",
+    "영업이익률": "opm",
+    "OPM": "opm",
 }
 DIRECTION_WORDS = {"qoq": re.compile(r"QoQ|전분기|직전\s*분기|전기\s*대비"), "yoy": re.compile(r"YoY|전년")}
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n")
+# 공시 표는 숫자에 단위를 붙이지 않고 표 머리에 "단위 : 백만원"으로 한 번만 쓴다. 그 단위로 표의 숫자를 환산한다.
+_UNIT_DECL = re.compile(r"단위\s*[:：]\s*(조원|억원|백만원|천원|원)(\s*,\s*%)?")
+_TABLE_PCT = re.compile(r"(?<![\d.,])-?\d+\.\d+(?![\d.,])")  # "단위 : 백만원, %" 표의 증감율 열(37.6, 547.3)
+_TABLE_NUM = re.compile(r"(?<![\d.,])-?\d{1,3}(?:,\d{3})+(?![\d,])")  # 천 단위 쉼표가 있는 숫자만(전화번호·연도 제외)
+TABLE_UNITS = {"조원": 10**12, "억원": 10**8, "백만원": 10**6, "천원": 10**3, "원": 1}
 
 
 @dataclass(frozen=True)
@@ -72,6 +82,11 @@ def allowed_values(ctx: VerifyContext, *, include_estimates: bool = True) -> All
     for chunk in ctx.chunk_texts:
         for n in extract_numbers(chunk):
             allowed[n.kind].append((n.value, False))
+        if unit := _UNIT_DECL.search(chunk):
+            scale = TABLE_UNITS[unit.group(1)]
+            allowed["money"] += [(Decimal(x.replace(",", "")) * scale, False) for x in _TABLE_NUM.findall(mask(chunk))]
+            if unit.group(2):
+                allowed["pct"] += [(Decimal(x), False) for x in _TABLE_PCT.findall(mask(chunk))]
     if include_estimates and ctx.comparison:
         _add_estimates(allowed, ctx.comparison)
     return allowed
@@ -123,11 +138,17 @@ def _check_numbers(output: DraftOutput, ctx: VerifyContext) -> list[VerifierErro
                     errors.append(VerifierError(rule="number", field=field, text=sentence, detail=detail))
                     continue
                 allowed = estimates
-            hit = [(m, d) for m, d in pairs if METRIC_WORDS[m].search(sentence) and DIRECTION_WORDS[d].search(sentence)]
+            norm = normalize(sentence)
+            directions = {d for d, pattern in DIRECTION_WORDS.items() if pattern.search(norm)}
+            metrics = [(m.start(), _METRIC_FIELD[m.group(0)]) for m in _METRIC.finditer(norm)]
+            cursor = 0
             for num in extract_numbers(sentence):
+                pos = norm.find(num.text, cursor)
+                cursor = pos + len(num.text) if pos >= 0 else cursor
+                metric = next((f for start, f in reversed(metrics) if 0 <= start < pos), None)
+                hit = [d for d in directions if (metric, d) in pairs]
                 if hit and num.kind == "pct":
-                    metric, direction = hit[0]
-                    detail = f"흑전·적전·적지 지표({metric} {direction})에 % 증감률 사용"
+                    detail = f"흑전·적전·적지 지표({metric} {hit[0]})에 % 증감률 사용"
                     errors.append(VerifierError(rule="transition", field=field, text=num.text, detail=detail))
                 elif not _matches(num, allowed):
                     detail = "SQL 값·주입 청크 어디에도 없는 숫자"

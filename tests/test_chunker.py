@@ -56,3 +56,27 @@ def test_prelim_profit_survives_prompt_limit(receipt, amount):
     injected = [" ".join(c.text.split())[:MAX_CHUNK_CHARS] for c in chunks]
     assert any(all(s in t for s in ("단위", "영업이익", amount)) for t in injected)
     assert all(len(c.text) <= MAX_CHUNK_CHARS for c in chunks)
+
+
+# rag-pipeline-reviewer(75ec240 사후 리뷰): CSS·스크립트 제거를 지키는 테스트가 없었다.
+# 스모크에서 공시 원문 앞부분 CSS가 그대로 청크에 들어가 수치가 빠진 적이 있다(67a7723).
+def test_style_and_script_content_never_reaches_chunks():
+    html = (
+        "<html><head><style>.a{color:red}</style><title>잠정실적</title></head>"
+        "<body><script>x=1</script><p>매출액 1,234 백만원</p><style>td{font-size:9pt}</style><p>끝</p></body></html>"
+    )
+
+    texts = [c.text for c in dart_chunks("20261028800036", "잠정실적", date(2026, 10, 28), "00164779", html)]
+
+    joined = "\n".join(texts)
+    assert "color" not in joined and "x=1" not in joined and "font-size" not in joined
+    assert "매출액 1,234 백만원" in joined
+
+
+def test_real_disclosure_with_leading_css_yields_body_text_first():
+    html = (FIX / "prelim" / "20261028800036.html").read_text(encoding="utf-8")
+
+    chunks = dart_chunks("20261028800036", "잠정실적", date(2026, 10, 28), "00164779", html)
+
+    assert all("{" not in c.text for c in chunks)  # CSS 규칙 블록이 없다
+    assert "실적기간" in chunks[0].text or "연결" in chunks[0].text

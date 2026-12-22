@@ -1,0 +1,361 @@
+"""Extract divisional results, verbatim current-quarter causal statements, and outlook from IR files.
+
+Never accesses the database or external network; operates strictly on local gitignored files
+listed in manifest.csv.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+from dataclasses import dataclass
+from datetime import date
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Literal
+
+from eval.experiments.ir_materials.pdf_text import PageText, extract_pdf_pages
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[2]
+
+Usability = Literal["사용 가능", "사용 불가", "사용 불가(공개일 미확인)"]
+
+_DISCLAIMER_RE = re.compile(
+    r"유의사항|Disclaimer|외부감사인의\s*(?:회계)?(?:감사|검토)|예측정보|자본시장과\s*금융투자업"
+)
+_OUTLOOK_HEADING_RE = re.compile(
+    r"^(?:전망|시장\s*전망|당사\s*계획|['‘’]?\d{2}\s*\.?\s*\d분기\s*전망|['‘’]?\d{2}\s*년\s*(?:전망|하반기)|"
+    r"20\d{2}\s*년\s*(?:\d분기|하반기|상반기)?\s*(?:전망)?)$"
+)
+_OUTLOOK_TEXT_RE = re.compile(
+    r"전망|예상|예정|계획|방침|기대|추진|목표|내다봤|이어질\s*것|확대할\s*것|강화하겠|지속될\s*것|"
+    r"나설\s*계획|키워간다는|가속화할|공급할\s*예정|준비\s*중|검토\s*중"
+)
+_CAUSE_RE = re.compile(
+    r"기여|견인|영향|힘입|따른|따라|인해|인한|때문|바탕으로|속에서|가운데|주도|호조|부진|감소로|증가로|"
+    r"확대로|상승으로|하락으로|절감으로|효율화로|효과로|부담으로|대응하여|대응으로|비경상\s*요인|"
+    r"가격\s*상승|판매\s*확대|수요\s*강세|원가\s*(?:상승|개선|부담)|환율\s*(?:상승|하락)|외환관련|투자자산"
+)
+_SEGMENT_PAGE_RE = re.compile(
+    r"사업\s*부문별\s*(?:매출|실적)|매출\s*분석|이익\s*분석|경영실적\s*비교표|경영실적\s*요약"
+)
+_SEGMENT_LINE_RE = re.compile(
+    r"^(?:총액|DX\s*부문|MX\s*/\s*네트워크|MX|VD\s*/\s*DA|VD|DS(?:\s*부문)?|메모리|SDC|Harman|"
+    r"DRAM|NAND|매출액?|영업이익|영업이익률|당기순이익|EBITDA|B/G|ASP|영업외손익)\b"
+)
+_SKIP_LINE_RE = re.compile(
+    r"^(?:※\s*배경사진|※\s*사진|※\s*본\s*자료|※\s*각\s*사업군|\*\s*(?:DS:|DX:|Harman|VD/DA|현금|차입금|EBITDA|D&A)|"
+    r"감사합니다|T\s*H\s*E\s*E\s*N\s*D|목차|발표자\s*소개|별첨\s*[1-4]|\[첨부\d\]|~~|\d{1,2})$"
+)
+_PUB_TIME_RE = re.compile(r'property="article:published_time"\s+content="(\d{4}-\d{2}-\d{2})')
+_BULLET_RE = re.compile(r"^[•·▪➢\-]\s*")
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+@dataclass(frozen=True)
+class ManifestRow:
+    company: str
+    stock_code: str
+    quarter: str
+    doc_type: str
+    title: str
+    published_date: str
+    date_source: str
+    eval_question_id: str
+    eval_as_of: str
+    usability: str
+    collection_status: str
+    local_file: str
+    source_url: str
+
+
+@dataclass(frozen=True)
+class ExtractedItem:
+    page: int
+    section: str
+    text: str
+
+
+@dataclass(frozen=True)
+class DocumentSummary:
+    segment_results: list[ExtractedItem]
+    change_reasons: list[ExtractedItem]
+    outlook: list[ExtractedItem]
+
+
+def evaluate_usability(published_date: str, as_of: str) -> Usability:
+    """Block materials published after eval_as_of or with unconfirmed dates."""
+    if not published_date or published_date.strip() == "미확인":
+        return "사용 불가(공개일 미확인)"
+    pub = date.fromisoformat(published_date.strip())
+    cutoff = date.fromisoformat(as_of.strip())
+    return "사용 가능" if pub <= cutoff else "사용 불가"
+
+
+def load_eval_cutoffs(
+    eval_set_path: Path = REPO_ROOT / "data" / "gold" / "eval_set.jsonl",
+) -> dict[tuple[str, str], tuple[str, str]]:
+    """Map (stock_code, quarter_label e.g. '4Q25') -> (question_id, as_of)."""
+    cutoffs: dict[tuple[str, str], tuple[str, str]] = {}
+    for line in eval_set_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        q_label = f"{row['q']}Q{row['fy'] % 100:02d}"
+        cutoffs[(row["stock_code"], q_label)] = (row["id"], row["as_of"])
+    return cutoffs
+
+
+def load_manifest(manifest_path: Path = HERE / "manifest.csv") -> list[ManifestRow]:
+    with manifest_path.open(encoding="utf-8-sig", newline="") as f:
+        return [ManifestRow(**row) for row in csv.DictReader(f)]
+
+
+class _ArticleHTMLParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_article = False
+        self.depth = 0
+        self.skip = 0
+        self.buf: list[str] = []
+        self.lines: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        d = dict(attrs)
+        cls = d.get("class") or ""
+        if not self.in_article and tag in ("div", "article") and (
+            "entry-content" in cls or "post-content" in cls or "view_con" in cls
+        ):
+            self.in_article = True
+            self.depth = 1
+            return
+        if self.in_article:
+            self.depth += 1
+            if tag in ("script", "style", "noscript"):
+                self.skip += 1
+            elif tag in ("p", "li", "tr", "h1", "h2", "h3", "h4", "br"):
+                self._flush()
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self.in_article:
+            return
+        if tag in ("script", "style", "noscript") and self.skip:
+            self.skip -= 1
+        elif tag in ("p", "li", "tr", "h1", "h2", "h3", "h4", "div"):
+            self._flush()
+        elif tag in ("td", "th"):
+            self.buf.append(" | ")
+        self.depth -= 1
+        if self.depth <= 0:
+            self.in_article = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_article and not self.skip:
+            self.buf.append(data)
+
+    def _flush(self) -> None:
+        s = " ".join("".join(self.buf).split()).strip(" |")
+        if s:
+            self.lines.append(s)
+        self.buf.clear()
+
+
+def extract_html_press_release(html_text: str) -> tuple[str, list[PageText]]:
+    """Extract publication date (or '미확인') and body text (as page 1) from press-release HTML."""
+    m = _PUB_TIME_RE.search(html_text)
+    pub_date = m.group(1) if m else "미확인"
+    parser = _ArticleHTMLParser()
+    parser.feed(html_text)
+    parser._flush()
+    return pub_date, [PageText(page=1, text="\n".join(parser.lines))]
+
+
+def _merge_wrapped_bullets(lines: list[str]) -> list[str]:
+    """Rejoin multi-line PDF bullets while preserving headings and table rows."""
+    merged: list[str] = []
+    for raw in lines:
+        line = raw.strip()
+        if not line or _SKIP_LINE_RE.match(line):
+            continue
+        is_new = (
+            bool(_BULLET_RE.match(line))
+            or bool(_OUTLOOK_HEADING_RE.match(line))
+            or line.startswith(("■", "※", "✓", "①", "②", "③", "", "➔"))
+            or len(line) <= 18
+            or bool(re.match(r"^(?:S\.LSI|Foundry|MX|NW|VD|DA|Harman|중소형|대\s*형|메모리|DRAM|NAND)\b", line))
+        )
+        if (
+            merged
+            and not is_new
+            and _BULLET_RE.match(merged[-1])
+            and not merged[-1].endswith((".", "다", "음", "임", "됨", "함"))
+            and not re.fullmatch(r"[\d.,%+\-()↑↓\s조원억]+", line)
+        ):
+            merged[-1] = f"{merged[-1]} {line}"
+        else:
+            merged.append(line)
+    return merged
+
+
+def _is_disclaimer_page(text: str) -> bool:
+    return bool(_DISCLAIMER_RE.search(text[:300]))
+
+
+def _is_outlook_page(first_lines: list[str]) -> bool:
+    head = " ".join(first_lines[:6])
+    return bool(
+        re.search(
+            r"시장\s*전망|당사\s*계획|추가\s*주주환원|Financial\s*Strategy|Product\s*/\s*Tech|"
+            r"LTA|CapEx|\d\s*분기\s*B/G|실행\s*역량\s*강화|공급할\s*수\s*있는\s*역량|포트폴리오\s*강화\s*예정",
+            head,
+        )
+    )
+
+
+def extract_ir_summary(pages: list[PageText], doc_type: str) -> DocumentSummary:
+    """Classify extracted pages into segment results, current-quarter causal statements, and outlook."""
+    segment_results: list[ExtractedItem] = []
+    change_reasons: list[ExtractedItem] = []
+    outlook: list[ExtractedItem] = []
+
+    for pg in pages:
+        raw_lines = [ln.strip() for ln in pg.text.splitlines() if ln.strip()]
+        if not raw_lines:
+            continue
+        if doc_type == "IR발표자료" and (pg.page <= 2 or _is_disclaimer_page(pg.text)):
+            continue
+
+        section = raw_lines[0][:60]
+        if doc_type == "보도자료":
+            _classify_press_release(pg.page, raw_lines, segment_results, change_reasons, outlook)
+            continue
+
+        # IR Presentation PDF
+        head3 = " ".join(raw_lines[:3])
+        if re.search(r"요약재무상태|요약현금흐름|현금흐름표|\[첨부[12]\]|재무\s*상태", head3):
+            continue
+
+        is_seg_page = bool(_SEGMENT_PAGE_RE.search(" ".join(raw_lines[:4])))
+        in_outlook = _is_outlook_page(raw_lines)
+        sub_section = section
+
+        for line in _merge_wrapped_bullets(raw_lines):
+            if _DISCLAIMER_RE.search(line):
+                continue
+            compact = "".join(line.split())
+            if _OUTLOOK_HEADING_RE.match(line) or re.match(r"^['‘’]?\d{2}\.?\s*\d?분기?전망", compact):
+                in_outlook = True
+                continue
+            if re.match(r"^(?:S\.LSI|Foundry|MX|NW|VD|DA|Harman|중소형|대\s*형|메모리|DRAM|NAND|DS|DX|SDC)$", line):
+                sub_section = f"{section} / {line}"
+                continue
+            if is_seg_page and _SEGMENT_LINE_RE.match(line) and re.search(r"\d", line):
+                segment_results.append(ExtractedItem(page=pg.page, section=sub_section, text=line))
+                continue
+            if in_outlook or _OUTLOOK_TEXT_RE.search(line):
+                if len(line) >= 12 and not re.fullmatch(r"[\d.,%+\-()↑↓\s조원억]+", line):
+                    outlook.append(ExtractedItem(page=pg.page, section=sub_section, text=line))
+                continue
+            if _CAUSE_RE.search(line) and len(line) >= 12:
+                change_reasons.append(ExtractedItem(page=pg.page, section=sub_section, text=line))
+
+    return DocumentSummary(
+        segment_results=segment_results,
+        change_reasons=change_reasons,
+        outlook=outlook,
+    )
+
+
+def _classify_press_release(
+    page: int,
+    lines: list[str],
+    segment_results: list[ExtractedItem],
+    change_reasons: list[ExtractedItem],
+    outlook: list[ExtractedItem],
+) -> None:
+    in_table = False
+    for line in lines:
+        if _DISCLAIMER_RE.search(line):
+            break
+        if "경영실적 비교표" in line:
+            in_table = True
+            segment_results.append(ExtractedItem(page=page, section="실적 비교표", text=line))
+            continue
+        if in_table:
+            if line.startswith("※"):
+                in_table = False
+            else:
+                segment_results.append(ExtractedItem(page=page, section="실적 비교표", text=line))
+            continue
+        if line.startswith("*"):
+            continue
+        for sent in _SENT_SPLIT_RE.split(line):
+            s = sent.strip()
+            if len(s) < 15:
+                continue
+            if _OUTLOOK_TEXT_RE.search(s):
+                outlook.append(ExtractedItem(page=page, section="보도자료 전망", text=s))
+            elif _CAUSE_RE.search(s):
+                change_reasons.append(ExtractedItem(page=page, section="보도자료 원인", text=s))
+
+
+def extract_row(row: ManifestRow, repo_root: Path = REPO_ROOT) -> DocumentSummary | None:
+    """Extract summary for one manifest row if its raw file exists locally."""
+    if not row.local_file:
+        return None
+    path = repo_root / row.local_file
+    if not path.exists():
+        return None
+    if path.suffix.lower() == ".pdf":
+        pages = extract_pdf_pages(path)
+    else:
+        _, pages = extract_html_press_release(path.read_text(encoding="utf-8", errors="replace"))
+    return extract_ir_summary(pages, row.doc_type)
+
+
+def render_markdown_report(manifest_path: Path = HERE / "manifest.csv", repo_root: Path = REPO_ROOT) -> str:
+    rows = load_manifest(manifest_path)
+    out: list[str] = ["# IR 자료 추출 요약 (로컬 생성본 — Git 미포함)", ""]
+    for row in rows:
+        usability = evaluate_usability(row.published_date, row.eval_as_of)
+        out.append(
+            f"## {row.company} {row.quarter} — {row.doc_type} "
+            f"(공개일: {row.published_date} | {row.eval_question_id} as_of: {row.eval_as_of} | **{usability}**)"
+        )
+        out.append(f"- 출처 URL: {row.source_url}")
+        out.append(f"- 수집 상태: {row.collection_status}")
+        summary = extract_row(row, repo_root=repo_root)
+        if summary is None:
+            out.append("- 본문 추출: 미수집(수동 다운로드 필요)")
+            out.append("")
+            continue
+        out.append("### 사업부/실적 요약")
+        for item in summary.segment_results[:20]:
+            out.append(f"- [p.{item.page} | {item.section}] {item.text}")
+        out.append("### 이번 분기 실적이 변한 이유 (원문)")
+        for item in summary.change_reasons:
+            out.append(f"- [p.{item.page} | {item.section}] {item.text}")
+        out.append("### 앞으로의 전망 (분리)")
+        for item in summary.outlook:
+            out.append(f"- [p.{item.page} | {item.section}] {item.text}")
+        out.append("")
+    return "\n".join(out)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Extract structured IR summaries from local raw files.")
+    parser.add_argument("--manifest", type=Path, default=HERE / "manifest.csv")
+    default_out = REPO_ROOT / "data" / "raw" / "ir_materials" / "extracted_summary.md"
+    parser.add_argument("--out", type=Path, default=default_out)
+    args = parser.parse_args()
+    report = render_markdown_report(args.manifest)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(report, encoding="utf-8")
+    print(f"Wrote {args.out} ({len(report)} chars)")
+
+
+if __name__ == "__main__":
+    main()

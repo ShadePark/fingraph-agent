@@ -79,3 +79,9 @@
 - 원인: 로컬 `.env`에 `POSTGRES_HOST`가 없어 기본값 `localhost`를 썼다. Windows에서 `localhost`는 `::1`과 `127.0.0.1`로 풀리는데, Docker Postgres는 `127.0.0.1:5432`에만 열려 있다. 그래서 DB 연결마다 `::1` 시도가 2.04초 만에 실패한 뒤 IPv4로 넘어갔다(직접 연결 측정: `localhost` 2.085초, `::1` 실패 2.041초, `127.0.0.1` 0.02초).
 - 해결: 로컬 `.env`에 `POSTGRES_HOST=127.0.0.1`을 추가했다(`.env`는 커밋하지 않음, 코드 변경 없음). 개발·배포 compose는 api 컨테이너에 `POSTGRES_HOST: postgres`를 직접 지정하고 `env_file`을 쓰지 않아 이 값이 컨테이너에 들어가지 않는다(`docker compose config`로 두 설정 모두 `POSTGRES_HOST: postgres` 확인).
 - 결과: `GET /drafts` 2.09초 → 0.08초, `GET /drafts/{id}/evidence` 2.07초 → 0.04초.
+
+### 2026-12-23 draft_v3 Q16 IR 인용이 세 번 모두 "연속된 quote" 오류 (Phase 5)
+- 문제: draft_v3 평가 Q16(SK하이닉스 4Q25)이 세 번의 시도 모두 "지정한 청크 본문에서 연속된 quote" 오류로 Key를 잃고 "공시에서 원인 확인 불가"가 됐다.
+- 원인: IR 청크 940의 한 항목이 PDF 기호 글꼴 화살표 글머리표 U+F0D8(사용자 정의 영역, 화면에 안 보임)로 시작했다. 모델 quote에는 이 문자가 빠져 본문의 연속 구절이 되지 못했다. 적재기의 `_BULLET`은 `•·▪➢-`만 지웠다. `fingraph_v3` IR 청크 중 U+F0D8이 든 것은 3개였고, 같은 quote는 두 항목에 걸쳐 있기도 했다.
+- 해결: `src/fingraph/ingest/ir_chunks.py`의 `_BULLET`에 U+F000~F0FF와 흔한 도형 글머리표를 넣고, 여러 항목을 잇는 IR 인용은 draft_v3_1에서 인용 오류로 막았다(docs/draft_v3_1_rules.md 3·4장, 이 커밋). `fingraph_v3`은 보존하고 `fingraph_v3_1`에 다시 적재한다.
+- 결과: 단위 테스트(U+F0D8 제거, 항목 경계 인용 차단) 통과, unit 436 passed, integration 26 passed. 평가 결과는 미측정.

@@ -39,8 +39,10 @@ MODEL_NAMES = {"bedrock": "bedrock", "ollama": "qwen"}
 # 기존 평가 결과(eval/results/{pipeline}_{model}.jsonl)는 draft_v1로 만들었다. 서비스 기본값(Deps)은 draft_v2이므로
 # 평가는 프롬프트를 명시하고, draft_v1이 아닌 결과는 {pipeline}_{model}_{prompt}.jsonl로 따로 저장한다.
 EVAL_PROMPT = "draft_v1"
-PROMPTS = ("draft_v1", "draft_v2", "draft_v3")
-V3_PROMPT, V3_DB = "draft_v3", "fingraph_v3"  # draft_v3는 IR 청크가 있는 복사본 DB에서만 돈다(docs/draft_v3_rules.md)
+PROMPTS = ("draft_v1", "draft_v2", "draft_v3", "draft_v3_1")
+# IR 청크가 있는 복사본 DB에서만 도는 프롬프트(docs/draft_v3_rules.md, docs/draft_v3_1_rules.md).
+PROMPT_DB = {"draft_v3": "fingraph_v3", "draft_v3_1": "fingraph_v3_1"}
+HOLDOUT_PROMPT = "draft_v3_1"
 
 
 class Question(BaseModel):
@@ -52,6 +54,38 @@ class Question(BaseModel):
     fy: int
     q: Quarter
     as_of: date
+
+
+def holdout_questions(ids: str | None = None) -> list[Question]:
+    """holdout 문항: manifest의 holdout 행(종목·분기 메타만 읽고 자료 본문은 열지 않음)마다 1문항.
+
+    as_of는 기존 20문항과 같이 DB financials의 default_as_of(해당 분기 실적 공시 접수일)다.
+    실적 행이 없으면 누락 사유를 출력하고 건너뛴다. 분석 프로필은 그 종목을 커버하는 애널리스트다.
+    """
+    from eval.experiments.ir_materials.extractor import load_manifest
+    from fingraph.db.repo import default_as_of
+    from fingraph.ingest.ir_chunks import is_holdout
+
+    pairs = sorted({(r.stock_code, r.quarter) for r in load_manifest() if is_holdout(r.__dict__)},
+                   key=lambda x: (x[0], int(x[1][2:]), int(x[1][0])))  # fmt: skip
+    analysts = load_analysts()
+    wanted = set(ids.split(",")) if ids else None
+    out = []
+    with psycopg.connect(**db_params()) as conn:
+        corp = dict(conn.execute("SELECT stock_code, corp_code FROM companies").fetchall())
+        for n, (stock, quarter) in enumerate(pairs, 1):
+            qid = f"H{n:02d}"
+            if wanted and qid not in wanted:
+                continue
+            fy, q = 2000 + int(quarter[2:]), int(quarter[0])
+            analyst = next(a for a, prof in analysts.items() if stock in prof.coverage)
+            try:
+                as_of = default_as_of(conn, corp[stock], fy, q)
+            except (KeyError, ValueError) as exc:
+                print(qid, stock, quarter, "누락:", _safe_error(exc), flush=True)
+                continue
+            out.append(Question(id=qid, analyst_id=analyst, stock_code=stock, fy=fy, q=q, as_of=as_of))
+    return out
 
 
 def _questions(path: Path, ids: str | None) -> list[Question]:
@@ -92,7 +126,7 @@ def _evaluate(item: Question, pipeline: Pipeline, provider: Provider, prompt: st
             retrieve_kg=kg,
             prompt_version=prompt,
             estimates_enabled=False,  # 실행 환경의 플래그와 무관하게 기존 평가 입력·출력 고정
-            retrieve_ir=IrSearch(conn, OllamaEmbedder()) if prompt == V3_PROMPT else None,
+            retrieve_ir=IrSearch(conn, OllamaEmbedder()) if prompt in PROMPT_DB else None,
         )
         run = run_draft if pipeline == "fingraph" else run_baseline
         result = run(deps, item.analyst_id, item.stock_code, item.fy, item.q, item.as_of)
@@ -182,17 +216,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--provider", required=True, choices=MODEL_NAMES)
     parser.add_argument("--ids", help="실행할 문항 ID 목록 (예: Q01,Q02). 생략하면 전체")
     parser.add_argument("--prompt", choices=PROMPTS, default=EVAL_PROMPT, help="FinGraph 프롬프트 (기본 draft_v1)")
+    parser.add_argument("--holdout", action="store_true", help=f"holdout 문항({HOLDOUT_PROMPT} 전용, 결과 파일 분리)")
     args = parser.parse_args(argv)
     if args.pipeline == "baseline" and args.prompt != EVAL_PROMPT:
         parser.error("--prompt는 fingraph에만 쓴다 (Baseline은 baseline_v1 고정)")
-    if (args.prompt == V3_PROMPT) != (db_params().get("dbname") == V3_DB):
-        parser.error(f"{V3_PROMPT}는 {V3_DB} DB에서만, 다른 프롬프트는 {V3_DB} 밖에서만 실행한다")
+    dbname = db_params().get("dbname")
+    if dbname != PROMPT_DB.get(args.prompt, dbname) or (args.prompt not in PROMPT_DB and dbname in PROMPT_DB.values()):
+        parser.error("draft_v3는 fingraph_v3, draft_v3_1은 fingraph_v3_1에서만, 다른 프롬프트는 그 밖에서만 실행한다")
+    if args.holdout and (args.pipeline != "fingraph" or args.prompt != HOLDOUT_PROMPT):
+        parser.error(f"--holdout은 fingraph · {HOLDOUT_PROMPT}에서만 쓴다")
     try:
-        items = _questions(GOLD, args.ids)
+        items = holdout_questions(args.ids) if args.holdout else _questions(GOLD, args.ids)
     except ValueError as exc:
         parser.error(_safe_error(exc))
 
-    suffix = "" if args.prompt == EVAL_PROMPT else f"_{args.prompt}"
+    suffix = ("" if args.prompt == EVAL_PROMPT else f"_{args.prompt}") + ("_holdout" if args.holdout else "")
     path = RESULTS_DIR / f"{args.pipeline}_{MODEL_NAMES[args.provider]}{suffix}.jsonl"
     if path.exists():
         _drop_broken_tail(path)

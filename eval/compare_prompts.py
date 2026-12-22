@@ -6,8 +6,15 @@
   연속 구절(공백 무시)인 문항. v1은 인용을 저장하지 않아 해당 없음.
 - 원인을 쓴 문항: Key가 "공시에서 원인 확인 불가"(v2·v3)나 "자료에서 확인되지 않음"으로 시작하지 않는 문항.
 
+draft_v3.1(docs/draft_v3_1_rules.md 5장): --versions로 비교할 버전을, --group-by로 문항 구분 기준 버전을 고른다.
+--holdout은 holdout 결과(정답지 없음)를 따로 집계한다. 수치 정확도는 정답지가 없어 "미측정"이다.
+
 사용: PYTHONPATH="src;." python -m eval.compare_prompts
+      PYTHONPATH="src;." python -m eval.compare_prompts --versions draft_v2,draft_v3,draft_v3_1 --group-by draft_v3_1
+      PYTHONPATH="src;." python -m eval.compare_prompts --holdout
 """
+
+import argparse
 
 import psycopg
 from dotenv import load_dotenv
@@ -20,8 +27,10 @@ FILES = {
     "draft_v1": "fingraph_bedrock",
     "draft_v2": "fingraph_bedrock_draft_v2",
     "draft_v3": "fingraph_bedrock_draft_v3",
-}
-DBS = {"draft_v1": "fingraph", "draft_v2": "fingraph", "draft_v3": "fingraph_v3"}
+}  # eval/cause_sheet.py(v1·v2·v3 판정 시트)가 쓰는 목록. 그대로 둔다
+ALL_FILES = {**FILES, "draft_v3_1": "fingraph_bedrock_draft_v3_1"}
+HOLDOUT_FILES = {"draft_v3_1": "fingraph_bedrock_draft_v3_1_holdout"}
+DBS = {"draft_v1": "fingraph", "draft_v2": "fingraph", "draft_v3": "fingraph_v3", "draft_v3_1": "fingraph_v3_1"}
 NO_CAUSE_V1 = "자료에서 확인되지 않음"
 
 
@@ -45,23 +54,25 @@ def _wrote_cause(key: str) -> bool:
     return not (key.strip() == NO_CAUSE or key.strip().startswith(NO_CAUSE_V1))
 
 
-def collect() -> tuple[dict, dict]:
-    gold = load_gold()
-    results = {v: load_results(RESULTS_DIR / f"{f}.jsonl") for v, f in FILES.items()}
-    ir_ids = {q for q, r in results["draft_v3"].items() if (r["retrieval"].get("v3_selection") or {}).get("ir_used")}
+def collect(files: dict[str, str] = FILES, group_by: str = "draft_v3", gold: dict | None = None) -> tuple[dict, dict]:
+    """files: 버전 → 결과 파일 이름. gold가 None이면 정답지(20문항)를 읽고, 빈 dict면 수치 정확도를 재지 않는다."""
+    gold = load_gold() if gold is None else gold
+    results = {v: load_results(RESULTS_DIR / f"{f}.jsonl") for v, f in files.items()}
+    ir_ids = {q for q, r in results[group_by].items() if (r["retrieval"].get("v3_selection") or {}).get("ir_used")}
     rows = {}
     for version, recs in results.items():
         with psycopg.connect(**{**db_params(), "dbname": DBS[version]}) as conn:
             for qid, rec in recs.items():
                 out = rec["output_json"]
                 rows[(version, qid)] = {
-                    "number_ok": score_numbers(rec["output_md"], gold[qid])[0],
+                    "number_ok": score_numbers(rec["output_md"], gold[qid])[0] if gold else None,
                     "cause": _wrote_cause(out["key"]),
                     "no_cause": out["key"].strip() == NO_CAUSE,
                     "quotes_ok": None if version == "draft_v1" else _quotes_in_source(conn, rec),
                     "context": len(out["context"]),
                 }
-    return rows, {"ir": sorted(ir_ids), "no_ir": sorted(q for q in gold if q not in ir_ids)}
+    qids = sorted(gold or results[group_by])
+    return rows, {"ir": sorted(ir_ids), "no_ir": [q for q in qids if q not in ir_ids], "versions": list(files)}
 
 
 def table(rows: dict, groups: dict) -> str:
@@ -69,7 +80,7 @@ def table(rows: dict, groups: dict) -> str:
             "| \"원인 확인 불가\" | 맥락 문장 |\n|---|---|---:|---:|---:|---:|---:|")  # fmt: skip
     lines = [head]
     for name, ids in (("IR 원인 배정", groups["ir"]), ("IR 없음", groups["no_ir"])):
-        for version in FILES:
+        for version in groups["versions"]:
             rs = [rows[(version, q)] for q in ids]
             n = len(rs)
             with_quotes = [r for r in rs if r["quotes_ok"] is not None]
@@ -78,9 +89,11 @@ def table(rows: dict, groups: dict) -> str:
                 if version == "draft_v1"
                 else f"{sum(r['quotes_ok'] for r in with_quotes)}/{len(with_quotes)}"
             )
-            number, cause = sum(r["number_ok"] for r in rs), sum(r["cause"] for r in rs)
+            cause = sum(r["cause"] for r in rs)
+            measured = [r["number_ok"] for r in rs if r["number_ok"] is not None]
+            number = f"{sum(measured)}/{n}" if len(measured) == n else "미측정"
             lines.append(
-                f"| {name} ({n}) | {version} | {number}/{n} | {cause}/{n} "
+                f"| {name} ({n}) | {version} | {number} | {cause}/{n} "
                 f"| {quote_cell} | {sum(r['no_cause'] for r in rs)}/{n} | {sum(r['context'] for r in rs)} |"
             )
     return "\n".join(lines)
@@ -88,6 +101,14 @@ def table(rows: dict, groups: dict) -> str:
 
 if __name__ == "__main__":
     load_dotenv()
-    rows, groups = collect()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--versions", default=",".join(FILES), help="비교할 버전(쉼표 구분)")
+    ap.add_argument("--group-by", default="draft_v3", help="IR 원인 배정 문항을 정하는 버전")
+    ap.add_argument("--holdout", action="store_true", help="draft_v3_1 holdout 결과(정답지 없음)")
+    args = ap.parse_args()
+    if args.holdout:
+        rows, groups = collect(HOLDOUT_FILES, "draft_v3_1", gold={})
+    else:
+        rows, groups = collect({v: ALL_FILES[v] for v in args.versions.split(",")}, args.group_by)
     print("IR 원인 배정 문항:", ", ".join(groups["ir"]) or "(없음)")
     print(table(rows, groups))

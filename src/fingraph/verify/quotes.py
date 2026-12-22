@@ -64,7 +64,12 @@ def _explicit_cause(quote: str, body: str) -> bool:
 
 
 def _problem(
-    line: QuotedSentence, chunk: RetrievedChunk | None, key: bool, receipt: str, ir_quarter: str | None = None
+    line: QuotedSentence,
+    chunk: RetrievedChunk | None,
+    key: bool,
+    receipt: str,
+    ir_quarter: str | None = None,
+    ir_items: bool = False,
 ) -> str | None:
     if chunk is None:
         return "text, doc_id, chunk_id, quote를 한 청크에서 모두 채워라."
@@ -77,7 +82,7 @@ def _problem(
     if text != quote:
         return "text는 quote 그대로 써라. 원문에 없는 해석을 덧붙이지 마라."
     if ir_quarter is not None:  # draft_v3
-        return _problem_v3(line, chunk, key, receipt, ir_quarter, quote, body)
+        return _problem_v3(line, chunk, key, receipt, ir_quarter, quote, body, ir_items)
     if key:
         if chunk.source_type != "dart" or chunk.is_synthetic or chunk.doc_id != receipt:
             return "당기 실적 공시 본문만 Key로 쓸 수 있다. 없으면 key=[]로 써라."
@@ -89,9 +94,21 @@ def _problem(
 
 
 def _problem_v3(
-    line: QuotedSentence, chunk: RetrievedChunk, key: bool, receipt: str, ir_quarter: str, quote: str, body: str
+    line: QuotedSentence,
+    chunk: RetrievedChunk,
+    key: bool,
+    receipt: str,
+    ir_quarter: str,
+    quote: str,
+    body: str,
+    ir_items: bool = False,
 ) -> str | None:
-    """Key 출처는 당기 실적 공시(원인 명시 문장)와 요청 분기 IR "원인" 청크만. 맥락은 표 행 복사를 뺀다."""
+    """Key 출처는 당기 실적 공시(원인 명시 문장)와 요청 분기 IR "원인" 청크만. 맥락은 표 행 복사를 뺀다.
+
+    ir_items(draft_v3_1): IR 청크는 줄마다 항목 하나다. 인용은 한 항목 안에 있어야 하고 여러 항목을 이을 수 없다.
+    """
+    if ir_items and chunk.source_type == "ir" and not any(quote in _compact(item) for item in chunk.text.split("\n")):
+        return "IR 항목 하나(한 줄) 안의 구절만 인용하라. 여러 항목을 이어 붙이지 마라."
     if key:
         if chunk.source_type == "ir":
             if chunk.ir_label != "원인":
@@ -117,7 +134,12 @@ def _key_text(line: QuotedSentence, by_id: dict) -> str:
 
 
 def check_quotes(
-    draft: QuotedDraft, chunks: list[RetrievedChunk], receipt: str, *, ir_quarter: str | None = None
+    draft: QuotedDraft,
+    chunks: list[RetrievedChunk],
+    receipt: str,
+    *,
+    ir_quarter: str | None = None,
+    ir_items: bool = False,
 ) -> tuple[DraftOutput, list[VerifierError], list[dict]]:
     """검증에 성공한 문장과 인용만 반환한다. 오류에는 삭제한 문장의 본문을 넣지 않는다.
 
@@ -133,7 +155,7 @@ def check_quotes(
             problem = "문장마다 text, doc_id, chunk_id, quote를 모두 써라."
             if line is not None:
                 chunk = by_id.get((line.doc_id, line.chunk_id))
-                problem = _problem(line, chunk, field == "key", receipt, ir_quarter)
+                problem = _problem(line, chunk, field == "key", receipt, ir_quarter, ir_items)
                 if problem is None:
                     valid.append(line)
                     quotes.append({"field": field, **line.model_dump()})

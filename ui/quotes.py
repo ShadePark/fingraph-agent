@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fingraph.schemas import DraftOutput, RetrievedChunk, VerifierReport
 from fingraph.verify.attempts import unique_match
 
-QUOTE_PROMPTS = ("draft_v2", "draft_v3")  # 인용 구절을 저장하는 프롬프트 버전
+QUOTE_PROMPTS = ("draft_v2", "draft_v3", "draft_v3_1")  # 인용 구절을 저장하는 프롬프트 버전
 QUOTE_WINDOW = 160  # 강조한 구절 앞뒤로 보여 줄 원문 글자 수
 RULE_LABELS = {
     "number": "수치 불일치",

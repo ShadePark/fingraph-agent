@@ -1,10 +1,13 @@
-"""IR 원인·전망 청크를 draft_v3 복사본 DB(fingraph_v3)에 적재한다. 운영 DB에는 쓰지 않는다.
+"""IR 원인·전망 청크를 draft_v3.1 복사본 DB(fingraph_v3_1)에 적재한다. 운영 DB에는 쓰지 않는다.
+
+fingraph_v3(draft_v3 평가 보존본)는 다시 적재하지 않는다. --db로 대상 DB를 고르며 fingraph_v3_1과 *_test만 받는다.
+holdout 자료는 --include-holdout일 때만 넣는다(docs/draft_v3_1_rules.md: 규칙 고정 뒤 1회).
 
 원본은 --raw-root(예: Antigravity 작업 폴더 fg-knowledge)의 manifest local_file을 읽기만 한다.
 본문은 DB에만 넣고, 적재 기록 CSV에는 메타와 글자 수만 남긴다(원본·전문은 Git에 넣지 않음).
 
-사용: POSTGRES_DB=fingraph_v3 PYTHONPATH="src;." \
-      python -m eval.experiments.ir_materials.load_v3 --raw-root <IR 원본이 있는 작업 폴더>
+사용: PYTHONPATH="src;." python -m eval.experiments.ir_materials.load_v3 \
+      --db fingraph_v3_1 --raw-root <IR 원본이 있는 작업 폴더> [--include-holdout]
 """
 
 import argparse
@@ -25,9 +28,10 @@ from fingraph.embed.ollama_embed import OllamaEmbedder
 from fingraph.ingest.ir_chunks import IrItem, plan_chunks, skip_reason
 
 log = logging.getLogger(__name__)
-ALLOWED_DB = "fingraph_v3"
+ALLOWED_DB = "fingraph_v3_1"
+PRESERVED_DB = "fingraph_v3"  # draft_v3 평가 보존본: 읽기만 한다
 MIN_HANGUL_RATIO = 0.3  # 추출 텍스트의 한글 비율이 이보다 낮으면 PDF 해석 실패로 보고 멈춘다
-REPORT = HERE / "v3_load.csv"
+REPORT = HERE / "v3_1_load.csv"  # draft_v3 적재 기록(v3_load.csv)은 보존
 
 INSERT_SQL = """
 INSERT INTO chunks (doc_id, source_type, doc_name, doc_date, corp_code, text, is_synthetic, embedding,
@@ -57,15 +61,17 @@ def _check_extraction(row, items: list[IrItem]) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--raw-root", type=Path, required=True, help="manifest local_file 기준 폴더(읽기만 함)")
+    ap.add_argument("--db", required=True, help=f"적재 대상 DB({ALLOWED_DB} 또는 *_test)")
+    ap.add_argument("--include-holdout", action="store_true", help="holdout 자료도 넣는다(규칙 고정 뒤 1회)")
     args = ap.parse_args()
-    params = db_params()
-    if params["dbname"] != ALLOWED_DB and not params["dbname"].endswith("_test"):
-        raise SystemExit(f"IR 적재는 {ALLOWED_DB} 또는 *_test DB에서만 한다")
+    if args.db == PRESERVED_DB or (args.db != ALLOWED_DB and not args.db.endswith("_test")):
+        raise SystemExit(f"IR 적재는 {ALLOWED_DB} 또는 *_test DB에서만 한다({PRESERVED_DB}는 보존)")
+    params = {**db_params(), "dbname": args.db}
 
     report, planned = [], []
     for row in load_manifest():
         fields = asdict(row)
-        if reason := skip_reason(fields):
+        if reason := skip_reason(fields, args.include_holdout):
             report.append({**_meta(fields), "status": f"제외: {reason}", "chunks": 0, "chars": 0})
             continue
         summary = extract_row(row, repo_root=args.raw_root)
@@ -79,26 +85,38 @@ def main() -> None:
             report.append({**_meta(fields), "status": "적재 없음: 원인·전망 항목 0개", "chunks": 0, "chars": 0})
             continue
         _check_extraction(row, items)
-        chunks = plan_chunks(fields, items)
+        chunks = plan_chunks(fields, items, include_holdout=args.include_holdout)
         planned += chunks
         report.append({**_meta(fields), "status": "적재", "chunks": len(chunks),
                        "chars": sum(len(c.text) for c in chunks)})  # fmt: skip
 
-    embed = OllamaEmbedder()
     with psycopg.connect(**params) as conn:
         corp = dict(conn.execute("SELECT stock_code, corp_code FROM companies").fetchall())
-        vectors = embed([c.text for c in planned]) if planned else []
+        # 문서 단위로 비교해 내용이 같은 문서는 그대로 둔다. holdout을 더해도 기존 청크 ID(평가 기록)가 바뀌지 않는다.
+        existing: dict[str, list] = {}
+        for doc, page, label, text in conn.execute(
+            "SELECT doc_id, ir_page, ir_label, text FROM chunks WHERE source_type = 'ir' ORDER BY chunk_id"
+        ):
+            existing.setdefault(doc, []).append((page, label, text))
+        changed = sorted({c.doc_id for c in planned
+                          if existing.get(c.doc_id) != [(x.page, x.label, x.text) for x in planned
+                                                        if x.doc_id == c.doc_id]})  # fmt: skip
+        todo = [c for c in planned if c.doc_id in changed]
+        vectors = OllamaEmbedder()([c.text for c in todo]) if todo else []
         with conn.transaction():
-            conn.execute("DELETE FROM chunks WHERE source_type = 'ir'")  # 같은 규칙으로 다시 적재할 수 있게
-            for c, vec in zip(planned, vectors, strict=True):
+            conn.execute("DELETE FROM chunks WHERE source_type = 'ir' AND doc_id = ANY(%s)", (changed,))
+            for c, vec in zip(todo, vectors, strict=True):
                 vector = json.dumps(vec, allow_nan=False)
                 conn.execute(INSERT_SQL, (c.doc_id, c.doc_name, c.doc_date, corp[c.stock_code], c.text, vector,
                                           c.quarter, c.page, c.label, c.doc_type))  # fmt: skip
-    with REPORT.open("w", encoding="utf-8-sig", newline="") as f:
+    kept = len({c.doc_id for c in planned}) - len(changed)
+    log.info("바뀐 문서 %d개만 다시 적재, 그대로 둔 문서 %d개", len(changed), kept)
+    report_path = REPORT.with_name(REPORT.stem + ("_holdout" if args.include_holdout else "") + ".csv")
+    with report_path.open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(report[0]))
         w.writeheader()
         w.writerows(report)
-    log.info("IR 청크 %d개 적재, 기록 %s", len(planned), REPORT)
+    log.info("IR 청크 %d개 적재(%s), 기록 %s", len(planned), args.db, report_path)
 
 
 def _meta(fields: dict[str, str]) -> dict[str, str]:

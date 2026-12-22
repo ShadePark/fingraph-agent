@@ -37,8 +37,46 @@ _OUTLOOK_TEXT_RE = re.compile(
 _CAUSE_RE = re.compile(
     r"기여|견인|영향|힘입|따른|따라|인해|인한|때문|바탕으로|속에서|가운데|주도|호조|부진|감소로|증가로|"
     r"확대로|상승으로|하락으로|절감으로|효율화로|효과로|부담으로|대응하여|대응으로|비경상\s*요인|"
-    r"가격\s*상승|판매\s*확대|수요\s*강세|원가\s*(?:상승|개선|부담)|환율\s*(?:상승|하락)|외환관련|투자자산"
+    r"가격\s*상승|판매\s*확대|수요\s*강세|원가\s*(?:상승|개선|부담)|환율\s*(?:상승|하락)"
 )
+# draft_v3.1 원인 분류 보정(docs/draft_v3_1_rules.md 2장). 회사·문항 전용 단어 없이 일반 규칙만 쓴다.
+# 1) 끝이 금액·비율로 끝나는 줄은 서술어 없는 "계정 + 금액" 줄이라 원인이 아니다.
+_ENDS_WITH_AMOUNT_RE = re.compile(r"[-+]?\d[\d.,]*\s*(?:조\s*원?|억\s*원?|원|%p?|배|bp)?\s*[)\]]?\s*$")
+# 2) 재무상태·주주환원 변화가 결과인 문장은 원인이 아니다(같은 문장에 손익 변동이 함께 있으면 예외).
+_BALANCE_RESULT_RE = re.compile(
+    r"현금성\s*자산|순현금|차입금|현금\s*흐름|배당|자사주|주주\s*환원|부채\s*비율|재무\s*구조"
+)
+_PL_CHANGE_RE = re.compile(
+    r"(?:매출|영업이익|순이익|수익성)[^.]{0,30}?(?:증가|감소|확대|축소|개선|악화|상승|하락|성장|늘|줄|흑자|적자)"
+)
+# 3) 지시어로 시작하는 문장은 그 문장 안에 실적 결과와 원인 표지가 함께 있어야 원인이다.
+_DEMONSTRATIVE_RE = re.compile(
+    r"^(?:이에\s*따라|이\s*같은|이와\s*같은|이러한|이를\s*통해|이로\s*인해|이처럼|그\s*결과)\s*"
+)
+# 4) 회사의 견해를 전하는 분석·진단·판단·평가 문장은 원인이 아니다(손익 지표 바로 뒤에 증감이 붙으면 예외).
+_ANALYSIS_RE = re.compile(r"(?:분석|진단|판단|평가)했다")
+_PL_CHANGE_NEAR_RE = re.compile(
+    r"(?:매출|영업이익|순이익|수익성)[^.]{0,10}?(?:증가|감소|확대|축소|개선|악화|상승|하락|성장|늘|줄|흑자|적자)"
+)
+_PERF_RE = re.compile(r"매출|영업이익|순이익|이익|수익성|실적|손익")
+_CHANGE_RE = re.compile(r"증가|감소|확대|축소|개선|악화|상승|하락|성장|늘|줄|흑자|적자|경신|달성|호조|부진")
+
+
+def is_cause_statement(text: str) -> bool:
+    """_CAUSE_RE로 걸린 줄·문장이 실적 변동의 원인 서술인지(전망 판별은 호출 전에 한다)."""
+    line = text.strip()
+    if _ENDS_WITH_AMOUNT_RE.search(line):
+        return False
+    if _BALANCE_RESULT_RE.search(line) and not _PL_CHANGE_RE.search(line):
+        return False
+    if _ANALYSIS_RE.search(line) and not _PL_CHANGE_NEAR_RE.search(line):
+        return False
+    if m := _DEMONSTRATIVE_RE.match(line):
+        rest = line[m.end():]
+        return bool(_PERF_RE.search(rest) and _CHANGE_RE.search(rest) and _CAUSE_RE.search(rest))
+    return True
+
+
 _SEGMENT_PAGE_RE = re.compile(
     r"사업\s*부문별\s*(?:매출|실적)|매출\s*분석|이익\s*분석|경영실적\s*비교표|경영실적\s*요약"
 )
@@ -265,7 +303,7 @@ def extract_ir_summary(pages: list[PageText], doc_type: str) -> DocumentSummary:
                 if len(line) >= 12 and not re.fullmatch(r"[\d.,%+\-()↑↓\s조원억]+", line):
                     outlook.append(ExtractedItem(page=pg.page, section=sub_section, text=line))
                 continue
-            if _CAUSE_RE.search(line) and len(line) >= 12:
+            if _CAUSE_RE.search(line) and len(line) >= 12 and is_cause_statement(line):
                 change_reasons.append(ExtractedItem(page=pg.page, section=sub_section, text=line))
 
     return DocumentSummary(
@@ -304,7 +342,7 @@ def _classify_press_release(
                 continue
             if _OUTLOOK_TEXT_RE.search(s):
                 outlook.append(ExtractedItem(page=page, section="보도자료 전망", text=s))
-            elif _CAUSE_RE.search(s):
+            elif _CAUSE_RE.search(s) and is_cause_statement(s):
                 change_reasons.append(ExtractedItem(page=page, section="보도자료 원인", text=s))
 
 

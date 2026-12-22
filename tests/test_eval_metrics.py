@@ -112,3 +112,22 @@ def test_report_adds_held_out_table_without_tuning_questions(tmp_path):
     assert "| FinGraph + Claude | 2/2 | 1/1 | 2/2 |" in full
     assert "| 조합 (N=1) |" in held_out and "| FinGraph + Claude | 1/1 | 해당 없음 | 1/1 |" in held_out
     assert note.startswith("주: Q06·Q20은 프롬프트·Verifier 튜닝")
+
+
+def test_source_ok_not_applicable_is_removed_from_denominator_and_counted_separately(tmp_path):
+    # 사용자 기준(2026-12-22): LLM이 고른 출처가 없는 문항은 source_ok "해당 없음"으로 분모에서 빼고 개수를 따로 보인다.
+    (tmp_path / "results").mkdir()
+    (tmp_path / "tags").mkdir()
+    write_tags(tmp_path / "tags" / "fingraph_bedrock.csv", [
+        {"id": "Q01", "number_ok": "1", "hop2": "해당 없음", "source_ok": "해당 없음"},
+        {"id": "Q20", "number_ok": "1", "hop2": "1", "source_ok": "1"},
+    ])  # fmt: skip
+    write_tags(tmp_path / "tags" / "fingraph_qwen.csv", [
+        {"id": "Q01", "number_ok": "1", "hop2": "해당 없음", "source_ok": "해당 없음"},
+        {"id": "Q20", "number_ok": "1", "hop2": "1", "source_ok": ""},
+    ])  # fmt: skip
+
+    table = build_table(FIX / "gold_sample.jsonl", tmp_path / "results", tmp_path / "tags")
+
+    assert "| FinGraph + Claude | 2/2 | 1/1 | 1/1 (해당 없음 1) |" in table
+    assert "| FinGraph + Qwen2.5 7B | 2/2 | 1/1 | 미측정 (판정 0/1, 해당 없음 1) |" in table

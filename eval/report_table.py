@@ -35,6 +35,16 @@ def _count(tags: list[dict[str, str]], column: str, denominator: int) -> str:
     return f"{sum(v == '1' for v in values)}/{denominator}"
 
 
+def _source_cell(tags: list[dict[str, str]], n: int) -> str:
+    """LLM이 고른 출처가 없는 문항(source_ok "해당 없음")은 분모에서 빼고 개수를 따로 보인다(2026-12-22 사용자 기준)"""
+    n_na = sum(t["source_ok"].strip() == NOT_APPLICABLE for t in tags)
+    cell = _count(tags, "source_ok", n - n_na)
+    if not n_na:
+        return cell
+    note = f"{NOT_APPLICABLE} {n_na}"
+    return f"{cell[:-1]}, {note})" if cell.endswith(")") else f"{cell} ({note})"
+
+
 def _verifier(pipeline: str, results: dict[str, dict[str, Any]] | None, n: int) -> str:
     if pipeline == "baseline":
         return NOT_APPLICABLE
@@ -65,7 +75,7 @@ def build_table(
         if tags_file.exists():
             with tags_file.open(encoding="utf-8-sig", newline="") as f:
                 tags = [t for t in csv.DictReader(f) if t["id"] in gold]
-            cells = [_count(tags, "number_ok", n), _count(tags, "hop2", n_hop), _count(tags, "source_ok", n)]
+            cells = [_count(tags, "number_ok", n), _count(tags, "hop2", n_hop), _source_cell(tags, n)]
         else:
             cells = [NOT_MEASURED] * 3
         lines.append(f"| {label} | " + " | ".join([*cells, _verifier(pipeline, results, n)]) + " |")

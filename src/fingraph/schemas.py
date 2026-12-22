@@ -126,12 +126,16 @@ class RetrievedChunk(_Frozen):
 
     chunk_id: int  # 한 문서(doc_id)가 여러 청크로 나뉘므로 평가 기록용으로 구분한다
     doc_id: str  # rcept_no 또는 메모 파일명. Verifier 출처 ID와 같은 값
-    source_type: Literal["dart", "concall", "memo"]
+    source_type: Literal["dart", "concall", "memo", "ir"]  # ir: draft_v3 IR 청크(복사본 DB에만 있음)
     doc_name: str | None
     doc_date: date
     corp_code: str | None
     text: str
     is_synthetic: bool  # 가상 메모(SYN_)면 True → 출처에 "가상" 표시
+    # 선택 항목(2026-12-23, draft_v3): IR 청크의 분기·페이지·원인/전망 구분. IR이 아니면 None
+    ir_quarter: str | None = None
+    ir_page: int | None = None
+    ir_label: Literal["원인", "전망"] | None = None
 
 
 class KGEdge(_Frozen):

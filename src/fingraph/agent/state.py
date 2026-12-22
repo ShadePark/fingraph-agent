@@ -42,6 +42,7 @@ class DraftState(TypedDict, total=False):
     attempt_errors: list[list[VerifierError]]
     attempt_records: list[AttemptError]  # 시도별 오류(유형·위치·해당 문장·사유). 재시도 프롬프트에는 쓰지 않는다
     removed_sentences: list[dict]  # draft_v2 인용 검증에서 지운 문장(시도·위치·문장·사유). retrieval에만 저장
+    v3_selection: dict  # draft_v3 IR 우선 배정 기록(후보·배정 수·빠진 청크·당기 공시 수). retrieval에만 저장
     model_id: str
     # render / save
     report: VerifierReport

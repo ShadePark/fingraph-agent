@@ -25,6 +25,7 @@ from fingraph.agent.graph import run_draft
 from fingraph.agent.nodes import Deps
 from fingraph.config import db_params, load_analysts, load_app_config
 from fingraph.db.graph import open_driver
+from fingraph.embed.ir_search import IrSearch
 from fingraph.embed.ollama_embed import OllamaEmbedder
 from fingraph.embed.search import VectorSearch
 from fingraph.kg.query import GraphSearch
@@ -38,7 +39,8 @@ MODEL_NAMES = {"bedrock": "bedrock", "ollama": "qwen"}
 # 기존 평가 결과(eval/results/{pipeline}_{model}.jsonl)는 draft_v1로 만들었다. 서비스 기본값(Deps)은 draft_v2이므로
 # 평가는 프롬프트를 명시하고, draft_v1이 아닌 결과는 {pipeline}_{model}_{prompt}.jsonl로 따로 저장한다.
 EVAL_PROMPT = "draft_v1"
-PROMPTS = ("draft_v1", "draft_v2")
+PROMPTS = ("draft_v1", "draft_v2", "draft_v3")
+V3_PROMPT, V3_DB = "draft_v3", "fingraph_v3"  # draft_v3는 IR 청크가 있는 복사본 DB에서만 돈다(docs/draft_v3_rules.md)
 
 
 class Question(BaseModel):
@@ -90,6 +92,7 @@ def _evaluate(item: Question, pipeline: Pipeline, provider: Provider, prompt: st
             retrieve_kg=kg,
             prompt_version=prompt,
             estimates_enabled=False,  # 실행 환경의 플래그와 무관하게 기존 평가 입력·출력 고정
+            retrieve_ir=IrSearch(conn, OllamaEmbedder()) if prompt == V3_PROMPT else None,
         )
         run = run_draft if pipeline == "fingraph" else run_baseline
         result = run(deps, item.analyst_id, item.stock_code, item.fy, item.q, item.as_of)
@@ -182,6 +185,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.pipeline == "baseline" and args.prompt != EVAL_PROMPT:
         parser.error("--prompt는 fingraph에만 쓴다 (Baseline은 baseline_v1 고정)")
+    if (args.prompt == V3_PROMPT) != (db_params().get("dbname") == V3_DB):
+        parser.error(f"{V3_PROMPT}는 {V3_DB} DB에서만, 다른 프롬프트는 {V3_DB} 밖에서만 실행한다")
     try:
         items = _questions(GOLD, args.ids)
     except ValueError as exc:

@@ -3,6 +3,7 @@
 import logging
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 from functools import cache
@@ -17,6 +18,7 @@ from pydantic import ValidationError
 from fingraph.agent.state import DraftState
 from fingraph.config import AnalystProfile
 from fingraph.db.repo import default_as_of, get_company, get_disclosures, get_quarterly, insert_draft
+from fingraph.embed.ir_search import MAX_IR_SLOTS, merge_v3
 from fingraph.estimates import comparison_for, estimates_enabled
 from fingraph.kg.step import STEP_TOPICS, render_step
 from fingraph.llm.llm_client import LLMClient, LLMError
@@ -38,6 +40,9 @@ MAX_TOKENS = 1500
 MAX_CHUNK_CHARS = 600
 WARNING_TEXT_CHARS = 40
 _KR_ID = re.compile(r"^KR:(\d{6})$")
+QUOTED_PROMPTS = ("draft_v2", "draft_v3")  # 문장별 인용 검증·Step KG 조립을 쓰는 프롬프트
+V3_PROMPT = "draft_v3"
+V3_BASE_EXTRA = 200  # IR 청크를 빼고도 기존 상위 k개를 그대로 얻도록 더 가져오는 후보 수(IR 청크 수보다 크게)
 
 
 @dataclass(frozen=True)
@@ -51,6 +56,8 @@ class Deps:
     # Step KG 조립·관계 검증·문장별 인용 검증은 draft_v2에만 적용하고 draft_v1은 머지 전 동작을 유지한다.
     prompt_version: str = "draft_v2"
     estimates_enabled: bool = field(default_factory=estimates_enabled)
+    # draft_v3 전용(선택): 당분기 IR 원인 청크 검색. None이면 IR 우선 배정 없이 기존 검색 그대로
+    retrieve_ir: Callable[[str, str, str, date, int], list[RetrievedChunk]] | None = None
 
 
 @cache
@@ -133,7 +140,11 @@ def retrieve_chunks(state: DraftState, deps: Deps) -> DraftState:
     # (평가 스모크 Q20 실측: 문장형 "…실적 배경과 …동인"은 제목 청크만, 키워드형은 표 청크도 상위 6개에 듦).
     label = f"{state['q']}Q{state['fy'] % 100:02d}"
     query = f"{state['company_name']} {label} 실적 매출액 영업이익 순이익 영업이익률 {' '.join(profile.focus_kpis)}"
-    chunks = deps.retrieve_chunks(query, corp_codes, as_of, k)
+    selection = None
+    if deps.prompt_version == V3_PROMPT:
+        chunks, selection = _v3_chunks(state, deps, query, corp_codes, label, k)
+    else:
+        chunks = deps.retrieve_chunks(query, corp_codes, as_of, k)
     late = [c.doc_id for c in chunks if c.doc_date > as_of]
     if late:  # 불변식 2
         raise ValueError(f"as_of {as_of} 이후 청크가 반환됨: {late}")
@@ -142,7 +153,21 @@ def retrieve_chunks(state: DraftState, deps: Deps) -> DraftState:
         raise ValueError(f"청크 검색 결과가 계약과 다름: {len(chunks)}개(k={k}), 범위 밖 {outside}, 중복 포함 여부")
     # 프롬프트와 Verifier가 같은 텍스트를 보도록 여기서 한 번만 자른다
     trimmed = [c.model_copy(update={"text": _one_line(c.text)[:MAX_CHUNK_CHARS]}) for c in chunks]
-    return {"chunks": trimmed, "query": query}
+    return {"chunks": trimmed, "query": query, **({"v3_selection": selection} if selection is not None else {})}
+
+
+def _v3_chunks(state: DraftState, deps: Deps, query: str, corp_codes: list[str], quarter: str, k: int):
+    """기존 검색(IR 제외) 상위 k개에 당분기 IR 원인 청크를 최대 2개 먼저 배정한다(docs/draft_v3_rules.md 2장)."""
+    as_of = state["as_of"]
+    pool = deps.retrieve_chunks(query, corp_codes, as_of, k + V3_BASE_EXTRA)
+    base = [c for c in pool if c.source_type != "ir"][:k]
+    ir = deps.retrieve_ir(query, state["corp_code"], quarter, as_of, MAX_IR_SLOTS) if deps.retrieve_ir else []
+    cur = _cur(state)
+
+    def is_current(c: RetrievedChunk) -> bool:
+        return c.source_type == "dart" and c.corp_code == state["corp_code"] and c.doc_date == cur.available_at
+
+    return merge_v3(base, ir, is_current, k)
 
 
 def _kg_names(conn: psycopg.Connection, paths: list[KGPath]) -> dict[str, str]:
@@ -173,6 +198,8 @@ def _fmt_chunks(chunks: list[RetrievedChunk], *, with_ids: bool = False) -> str:
     for c in chunks:
         ids = f"{c.doc_id} | {c.chunk_id}" if with_ids else c.doc_id
         mark = " (가상)" if c.is_synthetic else ""
+        if c.source_type == "ir":  # draft_v3: 모델이 원인과 전망을 구분하도록 IR 구분과 분기를 보여 준다
+            mark = f" [IR {c.ir_label} · {c.ir_quarter} · p.{c.ir_page}]"
         rows.append(f"- {ids} | {c.doc_name or '-'}{mark} | {c.doc_date} | {c.text}")
     return "\n".join(rows) or "(없음)"
 
@@ -198,14 +225,14 @@ def _prompts(state: DraftState, deps: Deps) -> tuple[str, str]:
         quarter_label=quarter_label(state["fy"], state["q"], _cur(state)), as_of=state["as_of"].isoformat(),
         table=render_table(state["rows"], state["fy"], state["q"]), filings=_fmt_filings(state["filings"]),
         kg_paths=_fmt_paths(state["kg_paths"], _kg_names(deps.conn, state["kg_paths"])),
-        chunks=_fmt_chunks(state["chunks"], with_ids=deps.prompt_version == "draft_v2"), retry_errors=retry,
+        chunks=_fmt_chunks(state["chunks"], with_ids=deps.prompt_version in QUOTED_PROMPTS), retry_errors=retry,
     )  # fmt: skip
     return system, user
 
 
 def draft(state: DraftState, deps: Deps) -> DraftState:
     system, user = _prompts(state, deps)
-    schema = QuotedDraft if deps.prompt_version == "draft_v2" else DraftOutput
+    schema = QuotedDraft if deps.prompt_version in QUOTED_PROMPTS else DraftOutput
     for attempt in range(SCHEMA_RETRIES + 1):
         result = deps.llm.generate(system, user, schema.model_json_schema(), temperature=0.0, max_tokens=MAX_TOKENS)
         try:
@@ -213,7 +240,8 @@ def draft(state: DraftState, deps: Deps) -> DraftState:
             update: DraftState = {"model_id": result.model_id}
             if isinstance(output, QuotedDraft):
                 raw = output
-                output, errors, quotes = check_quotes(raw, state["chunks"], _cur(state).rcept_no)
+                ir_quarter = f"{state['q']}Q{state['fy'] % 100:02d}" if deps.prompt_version == V3_PROMPT else None
+                output, errors, quotes = check_quotes(raw, state["chunks"], _cur(state).rcept_no, ir_quarter=ir_quarter)
                 removed = removed_lines(raw, errors, len(state["attempt_errors"]) + 1)
                 update.update(quote_errors=errors, quotes=quotes,
                               removed_sentences=[*state.get("removed_sentences", []), *removed])  # fmt: skip
@@ -231,16 +259,23 @@ def _known_ids(state: DraftState) -> frozenset[str]:
     return frozenset(c.doc_id for c in state["chunks"]) | frozenset(state["filings"])
 
 
+def _number_sources(state: DraftState, deps: Deps) -> tuple[str, ...]:
+    """숫자 대조용 청크 원문. draft_v3는 IR 본문을 빼서 숫자를 DART 값(SQL·DART 청크)으로만 인정한다."""
+    if deps.prompt_version == V3_PROMPT:
+        return tuple(c.text for c in state["chunks"] if c.source_type != "ir")
+    return tuple(c.text for c in state["chunks"])
+
+
 def verify_node(state: DraftState, deps: Deps) -> DraftState:
     ctx = VerifyContext(
-        rows=state["rows"], fy=state["fy"], q=state["q"], chunk_texts=tuple(c.text for c in state["chunks"]),
+        rows=state["rows"], fy=state["fy"], q=state["q"], chunk_texts=_number_sources(state, deps),
         known_ids=_known_ids(state), banned_terms=state["profile"].banned_terms,
-        allow_no_cause=deps.prompt_version == "draft_v2",
+        allow_no_cause=deps.prompt_version in QUOTED_PROMPTS,
         comparison=state.get("comparison"),
     )  # fmt: skip
     errors = verify(state["output"], ctx)
     errors.extend(state.get("quote_errors", []))
-    if deps.prompt_version == "draft_v2":
+    if deps.prompt_version in QUOTED_PROMPTS:
         errors.extend(check_kg_relations(state["output"].step, f"KR:{state['stock_code']}", state["kg_paths"]))
     attempt = len(state["attempt_errors"]) + 1
     records = attempt_records(errors, state["output"], attempt, state.get("removed_sentences", []))
@@ -269,13 +304,21 @@ def render(state: DraftState, deps: Deps) -> DraftState:
     }
     # 검증과 재시도는 모델 원문에 적용한다. 저장·표시할 Step은 마지막에 한 번만 조립한다.
     output = state["output"]
-    if deps.prompt_version == "draft_v2":
+    if deps.prompt_version in QUOTED_PROMPTS:
         step = render_step(output.step, f"KR:{state['stock_code']}", state["kg_paths"])
         output = output.model_copy(update={"step": step})
     md = render_report(state["company_name"], state["stock_code"], state["rows"], state["fy"], state["q"],
                        output, state["profile"].disclaimer, sources, warning,
                        comparison=state.get("comparison"))  # fmt: skip
     return {"report": report, "output": output, "output_md": md}
+
+
+_IR_FIELDS = frozenset({"ir_quarter", "ir_page", "ir_label"})
+
+
+def _chunk_record_exclude(chunk: RetrievedChunk) -> set[str]:
+    # IR이 아닌 청크는 IR 선택 필드를 빼서 draft_v1·v2 검색 기록 형식을 그대로 둔다.
+    return {"text"} if chunk.source_type == "ir" else {"text", *_IR_FIELDS}
 
 
 def _retrieval_record(state: DraftState) -> dict[str, Any]:
@@ -292,8 +335,9 @@ def _retrieval_record(state: DraftState) -> dict[str, Any]:
         "query": state["query"],
         **({"quotes": state["quotes"]} if "quotes" in state else {}),
         **({"removed_sentences": state["removed_sentences"]} if "removed_sentences" in state else {}),
+        **({"v3_selection": state["v3_selection"]} if "v3_selection" in state else {}),
         "filings": sorted(state["filings"]),
-        "chunks": [c.model_dump(mode="json", exclude={"text"}) for c in state["chunks"]],
+        "chunks": [c.model_dump(mode="json", exclude=_chunk_record_exclude(c)) for c in state["chunks"]],
         "kg_paths": [[*(x for e in p.edges for x in (e.source, e.relation, e.target)),
                       any(e.is_synthetic for e in p.edges)] for p in paths],
         "kg_evidence": [p.model_dump(mode="json") for p in paths],

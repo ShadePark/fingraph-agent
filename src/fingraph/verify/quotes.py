@@ -9,6 +9,8 @@ from pydantic.json_schema import SkipJsonSchema
 from fingraph.schemas import DraftOutput, RetrievedChunk, SourcedLine, VerifierError
 
 NO_CAUSE = "공시에서 원인 확인 불가"
+IR_PREFIX = "회사 설명에 따르면 "  # draft_v3: IR 원인 문장으로 쓴 Key 앞에 코드가 붙인다
+TABLE_ROW_MIN_CELLS = 3  # draft_v3: 세로줄로 나눈 칸이 이 수 이상이면 표 행 복사로 보고 맥락에서 뺀다
 _METRIC = re.compile(r"실적|매출|이익|손익|손실|수익성|흑자|적자")
 _CAUSAL = re.compile(r"원인|요인|기인|때문|로인해|로인한|영향으로|에따른|에따라|덕분|견인|이끌|주도|힘입")
 _UNCERTAIN = re.compile(
@@ -61,7 +63,9 @@ def _explicit_cause(quote: str, body: str) -> bool:
     return bool(_METRIC.search(quote) and _CAUSAL.search(quote) and not _UNCERTAIN.search(quote))
 
 
-def _problem(line: QuotedSentence, chunk: RetrievedChunk | None, key: bool, receipt: str) -> str | None:
+def _problem(
+    line: QuotedSentence, chunk: RetrievedChunk | None, key: bool, receipt: str, ir_quarter: str | None = None
+) -> str | None:
     if chunk is None:
         return "text, doc_id, chunk_id, quote를 한 청크에서 모두 채워라."
     quote, text, body = _compact(line.quote), _compact(line.text), _compact(chunk.text)
@@ -72,6 +76,8 @@ def _problem(line: QuotedSentence, chunk: RetrievedChunk | None, key: bool, rece
         return "항목 하나에 한 문장만 써라."
     if text != quote:
         return "text는 quote 그대로 써라. 원문에 없는 해석을 덧붙이지 마라."
+    if ir_quarter is not None:  # draft_v3
+        return _problem_v3(line, chunk, key, receipt, ir_quarter, quote, body)
     if key:
         if chunk.source_type != "dart" or chunk.is_synthetic or chunk.doc_id != receipt:
             return "당기 실적 공시 본문만 Key로 쓸 수 있다. 없으면 key=[]로 써라."
@@ -82,10 +88,41 @@ def _problem(line: QuotedSentence, chunk: RetrievedChunk | None, key: bool, rece
     return None
 
 
+def _problem_v3(
+    line: QuotedSentence, chunk: RetrievedChunk, key: bool, receipt: str, ir_quarter: str, quote: str, body: str
+) -> str | None:
+    """Key 출처는 당기 실적 공시(원인 명시 문장)와 요청 분기 IR "원인" 청크만. 맥락은 표 행 복사를 뺀다."""
+    if key:
+        if chunk.source_type == "ir":
+            if chunk.ir_label != "원인":
+                return "IR 전망 문장은 원인으로 쓸 수 없다. 당분기 IR 원인 문장이나 당기 공시만 Key로 써라."
+            if chunk.ir_quarter != ir_quarter:
+                return "요청 분기의 IR 원인 문장만 Key로 쓸 수 있다. 없으면 key=[]로 써라."
+            return None
+        if chunk.source_type != "dart" or chunk.is_synthetic or chunk.doc_id != receipt:
+            return "당기 실적 공시 본문이나 당분기 IR 원인 문장만 Key로 쓸 수 있다. 없으면 key=[]로 써라."
+        if not _explicit_cause(quote, body):
+            return "공시가 실적 원인을 명시한 문장만 써라. 없으면 key=[]로 써라."
+        return None
+    if len(line.quote.split("|")) >= TABLE_ROW_MIN_CELLS:
+        return "표 행을 그대로 옮긴 문장은 맥락에 쓰지 않는다."
+    if _CAUSAL.search(quote) or chunk.source_type == "ir" and chunk.ir_label == "원인":
+        return "실적 원인은 Key에서만 다루고 맥락에서는 생략하라."
+    return None
+
+
+def _key_text(line: QuotedSentence, by_id: dict) -> str:
+    chunk = by_id[(line.doc_id, line.chunk_id)]
+    return f"{IR_PREFIX}{line.text.strip()}" if chunk.source_type == "ir" else line.text.strip()
+
+
 def check_quotes(
-    draft: QuotedDraft, chunks: list[RetrievedChunk], receipt: str
+    draft: QuotedDraft, chunks: list[RetrievedChunk], receipt: str, *, ir_quarter: str | None = None
 ) -> tuple[DraftOutput, list[VerifierError], list[dict]]:
-    """검증에 성공한 문장과 인용만 반환한다. 오류에는 삭제한 문장의 본문을 넣지 않는다."""
+    """검증에 성공한 문장과 인용만 반환한다. 오류에는 삭제한 문장의 본문을 넣지 않는다.
+
+    ir_quarter(draft_v3의 요청 분기)가 있으면 Key에 당분기 IR 원인 문장을 허용하고 그 앞에 IR_PREFIX를 붙인다.
+    """
     by_id = {(c.doc_id, c.chunk_id): c for c in chunks}
     errors = []
     quotes = []
@@ -96,7 +133,7 @@ def check_quotes(
             problem = "문장마다 text, doc_id, chunk_id, quote를 모두 써라."
             if line is not None:
                 chunk = by_id.get((line.doc_id, line.chunk_id))
-                problem = _problem(line, chunk, field == "key", receipt)
+                problem = _problem(line, chunk, field == "key", receipt, ir_quarter)
                 if problem is None:
                     valid.append(line)
                     quotes.append({"field": field, **line.model_dump()})
@@ -108,7 +145,7 @@ def check_quotes(
     context = accepted("context", draft.context)
     output = DraftOutput(
         signal=draft.signal,
-        key=" ".join(line.text.strip() for line in keys) or NO_CAUSE,
+        key=" ".join(_key_text(line, by_id) for line in keys) or NO_CAUSE,
         key_source_ids=list(dict.fromkeys(line.doc_id for line in keys)),
         step=draft.step,
         context=[SourcedLine(text=line.text.strip(), source_ids=[line.doc_id]) for line in context],

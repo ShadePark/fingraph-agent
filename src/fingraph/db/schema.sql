@@ -38,13 +38,21 @@ CREATE TABLE financials (
 CREATE TABLE chunks (
   chunk_id     BIGSERIAL PRIMARY KEY,
   doc_id       TEXT NOT NULL,          -- rcept_no 또는 메모 파일명
-  source_type  TEXT NOT NULL CHECK (source_type IN ('dart', 'concall', 'memo')),
+  source_type  TEXT NOT NULL CHECK (source_type IN ('dart', 'concall', 'memo', 'ir')),
   doc_name     TEXT,
-  doc_date     DATE NOT NULL,          -- as_of 필터에 사용. 날짜 없는 문서는 적재하지 않는다
+  doc_date     DATE NOT NULL,          -- as_of 필터에 사용. 날짜 없는 문서는 적재하지 않는다(IR은 공개일)
   corp_code    CHAR(8) REFERENCES companies,
   text         TEXT NOT NULL,
   is_synthetic BOOLEAN NOT NULL DEFAULT FALSE,
-  embedding    VECTOR(1024)
+  embedding    VECTOR(1024),
+  -- 선택 열(draft_v3, 2026-12-23): IR 청크 메타. IR이 아닌 청크는 모두 NULL
+  ir_quarter   TEXT,                   -- 예: 2Q26
+  ir_page      INT,
+  ir_label     TEXT CHECK (ir_label IN ('원인', '전망')),
+  ir_doc_type  TEXT,                   -- IR발표자료 | 보도자료
+  CONSTRAINT chunks_ir_meta_check CHECK (
+    (source_type = 'ir') = (ir_quarter IS NOT NULL AND ir_page IS NOT NULL AND ir_label IS NOT NULL)
+  )
 );
 
 CREATE TABLE drafts (

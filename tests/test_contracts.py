@@ -80,3 +80,18 @@ def test_verifier_report_attempt_errors_is_optional_and_fixed():
         "attempt", "rule", "field", "location", "text", "sentence", "sentences_in_field", "removed", "detail",
     ]  # fmt: skip
     assert all("attempt_errors" not in d["verifier_report"] for d in json.loads(MOCK.read_text(encoding="utf-8")))
+
+
+def test_ir_chunk_fields_are_optional_and_non_ir_records_keep_old_shape():
+    # 2026-12-23 계약 변경(draft_v3): source_type "ir"과 IR 메타 선택 필드, chunks 테이블의 nullable IR 열.
+    from datetime import date
+
+    from fingraph.agent.nodes import _chunk_record_exclude
+
+    chunk = RetrievedChunk(chunk_id=1, doc_id="20261028800036", source_type="dart", doc_name="공시",
+                           doc_date=date(2026, 10, 28), corp_code="00164779", text="t", is_synthetic=False)  # fmt: skip
+    assert (chunk.ir_quarter, chunk.ir_page, chunk.ir_label) == (None, None, None)
+    record = chunk.model_dump(mode="json", exclude=_chunk_record_exclude(chunk))
+    assert set(record) == {"chunk_id", "doc_id", "source_type", "doc_name", "doc_date", "corp_code", "is_synthetic"}
+    sql = (Path(__file__).parents[1] / "src" / "fingraph" / "db" / "schema.sql").read_text(encoding="utf-8")
+    assert "'dart', 'concall', 'memo', 'ir'" in sql and "chunks_ir_meta_check" in sql

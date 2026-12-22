@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fingraph.schemas import DraftOutput, RetrievedChunk, VerifierReport
 from fingraph.verify.attempts import unique_match
 
-QUOTE_PROMPT = "draft_v2"  # 인용 구절을 저장하는 프롬프트 버전
+QUOTE_PROMPTS = ("draft_v2", "draft_v3")  # 인용 구절을 저장하는 프롬프트 버전
 QUOTE_WINDOW = 160  # 강조한 구절 앞뒤로 보여 줄 원문 글자 수
 RULE_LABELS = {
     "number": "수치 불일치",
@@ -120,7 +120,7 @@ def missing_quote_note(prompt_version: str, field: str) -> str | None:
     """Key·맥락 문장에 인용 구절이 없을 때 화면에 남길 한 줄. Signal·Step은 인용 대상이 아니다."""
     if field not in ("key", "context"):
         return None
-    if prompt_version != QUOTE_PROMPT:
+    if prompt_version not in QUOTE_PROMPTS:
         return f"인용 구절 없음: {prompt_version} 초안은 문장별 인용 구절을 저장하지 않습니다(문서 단위 출처만 표시)."
     return "인용 구절 없음: 이 문장에 저장된 원문 인용 구절이 없습니다."
 

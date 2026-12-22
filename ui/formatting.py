@@ -39,6 +39,7 @@ _SOURCE_TYPE_LABELS: dict[str, str] = {
     "dart": "공시",
     "concall": "컨콜",
     "memo": "메모",
+    "ir": "IR",
 }
 
 TOOLTIP_NUMBER_MATCH = (

@@ -8,10 +8,14 @@
 
 draft_v3.1(docs/draft_v3_1_rules.md 5장): --versions로 비교할 버전을, --group-by로 문항 구분 기준 버전을 고른다.
 --holdout은 holdout 결과(정답지 없음)를 따로 집계한다. 수치 정확도는 정답지가 없어 "미측정"이다.
+draft_v3.2(docs/draft_v3_2_rules.md 5장): --holdout-tag holdout_2024로 draft_v3_2의 2024 holdout 결과를 집계한다.
 
 사용: PYTHONPATH="src;." python -m eval.compare_prompts
       PYTHONPATH="src;." python -m eval.compare_prompts --versions draft_v2,draft_v3,draft_v3_1 --group-by draft_v3_1
       PYTHONPATH="src;." python -m eval.compare_prompts --holdout
+      PYTHONPATH="src;." python -m eval.compare_prompts --versions draft_v2,draft_v3,draft_v3_1,draft_v3_2 \
+          --group-by draft_v3_2
+      PYTHONPATH="src;." python -m eval.compare_prompts --holdout-tag holdout_2024
 """
 
 import argparse
@@ -28,9 +32,14 @@ FILES = {
     "draft_v2": "fingraph_bedrock_draft_v2",
     "draft_v3": "fingraph_bedrock_draft_v3",
 }  # eval/cause_sheet.py(v1·v2·v3 판정 시트)가 쓰는 목록. 그대로 둔다
-ALL_FILES = {**FILES, "draft_v3_1": "fingraph_bedrock_draft_v3_1"}
+ALL_FILES = {**FILES, "draft_v3_1": "fingraph_bedrock_draft_v3_1", "draft_v3_2": "fingraph_bedrock_draft_v3_2"}
 HOLDOUT_FILES = {"draft_v3_1": "fingraph_bedrock_draft_v3_1_holdout"}
-DBS = {"draft_v1": "fingraph", "draft_v2": "fingraph", "draft_v3": "fingraph_v3", "draft_v3_1": "fingraph_v3_1"}
+HOLDOUT_SETS = {  # 태그 → (버전 → 결과 파일, 문항 구분 기준 버전)
+    "holdout": (HOLDOUT_FILES, "draft_v3_1"),
+    "holdout_2024": ({"draft_v3_2": "fingraph_bedrock_draft_v3_2_holdout2024"}, "draft_v3_2"),
+}
+DBS = {"draft_v1": "fingraph", "draft_v2": "fingraph", "draft_v3": "fingraph_v3", "draft_v3_1": "fingraph_v3_1",
+       "draft_v3_2": "fingraph_v3_2"}  # fmt: skip
 NO_CAUSE_V1 = "자료에서 확인되지 않음"
 
 
@@ -105,9 +114,12 @@ if __name__ == "__main__":
     ap.add_argument("--versions", default=",".join(FILES), help="비교할 버전(쉼표 구분)")
     ap.add_argument("--group-by", default="draft_v3", help="IR 원인 배정 문항을 정하는 버전")
     ap.add_argument("--holdout", action="store_true", help="draft_v3_1 holdout 결과(정답지 없음)")
+    ap.add_argument("--holdout-tag", choices=HOLDOUT_SETS, help="태그별 holdout 결과(정답지 없음)")
     args = ap.parse_args()
-    if args.holdout:
-        rows, groups = collect(HOLDOUT_FILES, "draft_v3_1", gold={})
+    tag = args.holdout_tag or ("holdout" if args.holdout else None)
+    if tag:
+        files, group_by = HOLDOUT_SETS[tag]
+        rows, groups = collect(files, group_by, gold={})
     else:
         rows, groups = collect({v: ALL_FILES[v] for v in args.versions.split(",")}, args.group_by)
     print("IR 원인 배정 문항:", ", ".join(groups["ir"]) or "(없음)")

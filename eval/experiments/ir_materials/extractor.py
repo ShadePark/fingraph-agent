@@ -59,12 +59,20 @@ _PL_CHANGE_NEAR_RE = re.compile(
     r"(?:매출|영업이익|순이익|수익성)[^.]{0,10}?(?:증가|감소|확대|축소|개선|악화|상승|하락|성장|늘|줄|흑자|적자)"
 )
 _PERF_RE = re.compile(r"매출|영업이익|순이익|이익|수익성|실적|손익")
+# draft_v3.2(docs/draft_v3_2_rules.md 3장) 5) 분기 원인 후보에서 연간 범위를 명시한 문장은 뺀다.
+_ANNUAL_RANGE_RE = re.compile(r"연간\s*(?:기준|최대|매출|영업이익)|상반기.*하반기")
+# draft_v3.2 전망 페이지 보강: 상단 6줄의 계획·전략 표지, 서술 줄 중 전망 줄 비율 하한
+_OUTLOOK_HEAD_V32_RE = re.compile(r"계획\s*유지|성장\s*계획|전략")
+OUTLOOK_LINE_RATIO = 0.5
+NARRATIVE_MIN_CHARS = 12  # 원인·전망 항목의 최소 길이와 같다
 _CHANGE_RE = re.compile(r"증가|감소|확대|축소|개선|악화|상승|하락|성장|늘|줄|흑자|적자|경신|달성|호조|부진")
 
 
 def is_cause_statement(text: str) -> bool:
     """_CAUSE_RE로 걸린 줄·문장이 실적 변동의 원인 서술인지(전망 판별은 호출 전에 한다)."""
     line = text.strip()
+    if _ANNUAL_RANGE_RE.search(line):
+        return False
     if _ENDS_WITH_AMOUNT_RE.search(line):
         return False
     if _BALANCE_RESULT_RE.search(line) and not _PL_CHANGE_RE.search(line):
@@ -115,6 +123,7 @@ class ExtractedItem:
     page: int
     section: str
     text: str
+    page_title: str = ""  # draft_v3.2: IR발표자료 슬라이드 첫 줄(원문 그대로). 보도자료는 빈 값
 
 
 @dataclass(frozen=True)
@@ -259,6 +268,37 @@ def _is_outlook_page(first_lines: list[str]) -> bool:
     )
 
 
+def _is_narrative(line: str) -> bool:
+    """서술 줄: 최소 길이 이상이고 숫자·기호만으로 된 표 줄이 아니며 한글이 있는 줄."""
+    return (
+        len(line) >= NARRATIVE_MIN_CHARS
+        and not re.fullmatch(r"[\d.,%+\-()↑↓\s조원억]+", line)
+        and bool(re.search(r"[가-힣]", line))
+    )
+
+
+def _is_outlook_heading(line: str) -> bool:
+    compact = "".join(line.split())
+    return bool(_OUTLOOK_HEADING_RE.match(line) or re.match(r"^['‘’]?\d{2}\.?\s*\d?분기?전망", compact))
+
+
+def _is_outlook_page_v32(raw_lines: list[str], lines: list[str]) -> bool:
+    """draft_v3.2: 상단 6줄에 계획·전략 표지가 있거나, 서술 줄의 절반 이상이 전망 표현이면 페이지 전체가 전망이다.
+
+    서술 줄은 첫 전망 제목(예: "전망") 앞의 줄만 센다. 제목 아래 줄은 이미 제목으로 전망이 되므로 비율에 넣지 않는다.
+    """
+    if _OUTLOOK_HEAD_V32_RE.search(" ".join(raw_lines[:6])):
+        return True
+    before = []
+    for ln in lines:
+        if _is_outlook_heading(ln):
+            break
+        before.append(ln)
+    narrative = [ln for ln in before if _is_narrative(ln) and not _DISCLAIMER_RE.search(ln)]
+    outlook = [ln for ln in narrative if _OUTLOOK_TEXT_RE.search(ln)]
+    return bool(narrative) and len(outlook) >= OUTLOOK_LINE_RATIO * len(narrative)
+
+
 def extract_ir_summary(pages: list[PageText], doc_type: str) -> DocumentSummary:
     """Classify extracted pages into segment results, current-quarter causal statements, and outlook."""
     segment_results: list[ExtractedItem] = []
@@ -283,28 +323,29 @@ def extract_ir_summary(pages: list[PageText], doc_type: str) -> DocumentSummary:
             continue
 
         is_seg_page = bool(_SEGMENT_PAGE_RE.search(" ".join(raw_lines[:4])))
-        in_outlook = _is_outlook_page(raw_lines)
+        lines = _merge_wrapped_bullets(raw_lines)
+        in_outlook = _is_outlook_page(raw_lines) or _is_outlook_page_v32(raw_lines, lines)
         sub_section = section
+        title = raw_lines[0]
 
-        for line in _merge_wrapped_bullets(raw_lines):
+        for line in lines:
             if _DISCLAIMER_RE.search(line):
                 continue
-            compact = "".join(line.split())
-            if _OUTLOOK_HEADING_RE.match(line) or re.match(r"^['‘’]?\d{2}\.?\s*\d?분기?전망", compact):
+            if _is_outlook_heading(line):
                 in_outlook = True
                 continue
             if re.match(r"^(?:S\.LSI|Foundry|MX|NW|VD|DA|Harman|중소형|대\s*형|메모리|DRAM|NAND|DS|DX|SDC)$", line):
                 sub_section = f"{section} / {line}"
                 continue
             if is_seg_page and _SEGMENT_LINE_RE.match(line) and re.search(r"\d", line):
-                segment_results.append(ExtractedItem(page=pg.page, section=sub_section, text=line))
+                segment_results.append(ExtractedItem(pg.page, sub_section, line, title))
                 continue
             if in_outlook or _OUTLOOK_TEXT_RE.search(line):
                 if len(line) >= 12 and not re.fullmatch(r"[\d.,%+\-()↑↓\s조원억]+", line):
-                    outlook.append(ExtractedItem(page=pg.page, section=sub_section, text=line))
+                    outlook.append(ExtractedItem(pg.page, sub_section, line, title))
                 continue
             if _CAUSE_RE.search(line) and len(line) >= 12 and is_cause_statement(line):
-                change_reasons.append(ExtractedItem(page=pg.page, section=sub_section, text=line))
+                change_reasons.append(ExtractedItem(pg.page, sub_section, line, title))
 
     return DocumentSummary(
         segment_results=segment_results,

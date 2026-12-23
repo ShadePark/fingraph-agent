@@ -10,6 +10,7 @@ from fingraph.schemas import DraftOutput, RetrievedChunk, SourcedLine, VerifierE
 
 NO_CAUSE = "공시에서 원인 확인 불가"
 IR_PREFIX = "회사 설명에 따르면 "  # draft_v3: IR 원인 문장으로 쓴 Key 앞에 코드가 붙인다
+IR_SECTION_PREFIX = "회사 설명({section})에 따르면 "  # draft_v3.2: IR 청크에 ir_section이 있을 때
 TABLE_ROW_MIN_CELLS = 3  # draft_v3: 세로줄로 나눈 칸이 이 수 이상이면 표 행 복사로 보고 맥락에서 뺀다
 _METRIC = re.compile(r"실적|매출|이익|손익|손실|수익성|흑자|적자")
 _CAUSAL = re.compile(r"원인|요인|기인|때문|로인해|로인한|영향으로|에따른|에따라|덕분|견인|이끌|주도|힘입")
@@ -129,8 +130,17 @@ def _problem_v3(
 
 
 def _key_text(line: QuotedSentence, by_id: dict) -> str:
+    """최종 Key 문장. IR 문장 앞에만 접두를 붙인다(draft_v3.2: 사업부·섹션 제목이 있으면 괄호로 함께 표시).
+
+    검증(text == quote)은 접두 없이 모델 원문으로 이미 끝났다. 제목은 인용문 밖에 코드가 붙인다.
+    """
     chunk = by_id[(line.doc_id, line.chunk_id)]
-    return f"{IR_PREFIX}{line.text.strip()}" if chunk.source_type == "ir" else line.text.strip()
+    text = line.text.strip()
+    if chunk.source_type != "ir":
+        return text
+    if chunk.ir_section:
+        return f"{IR_SECTION_PREFIX.format(section=chunk.ir_section)}{text}"
+    return f"{IR_PREFIX}{text}"
 
 
 def check_quotes(

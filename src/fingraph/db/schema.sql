@@ -50,6 +50,7 @@ CREATE TABLE chunks (
   ir_page      INT,
   ir_label     TEXT CHECK (ir_label IN ('원인', '전망')),
   ir_doc_type  TEXT,                   -- IR발표자료 | 보도자료
+  ir_section   TEXT,                   -- 선택(draft_v3.2): IR발표자료 슬라이드 사업부·섹션 제목. 없으면 NULL
   CONSTRAINT chunks_ir_meta_check CHECK (
     (source_type = 'ir') = (ir_quarter IS NOT NULL AND ir_page IS NOT NULL AND ir_label IS NOT NULL)
   )

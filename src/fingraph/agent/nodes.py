@@ -40,9 +40,10 @@ MAX_TOKENS = 1500
 MAX_CHUNK_CHARS = 600
 WARNING_TEXT_CHARS = 40
 _KR_ID = re.compile(r"^KR:(\d{6})$")
-QUOTED_PROMPTS = ("draft_v2", "draft_v3", "draft_v3_1")  # 문장별 인용 검증·Step KG 조립을 쓰는 프롬프트
-V3_PROMPTS = ("draft_v3", "draft_v3_1")  # IR 원인 우선 배정·IR Key·DART 숫자만
-IR_LINE_PROMPTS = ("draft_v3_1",)  # IR 청크의 항목(줄) 경계를 검증까지 보존하고 여러 항목을 잇는 인용을 막는다
+QUOTED_PROMPTS = ("draft_v2", "draft_v3", "draft_v3_1", "draft_v3_2")  # 문장별 인용 검증·Step KG 조립을 쓰는 프롬프트
+V3_PROMPTS = ("draft_v3", "draft_v3_1", "draft_v3_2")  # IR 원인 우선 배정·IR Key·DART 숫자만
+# IR 청크의 항목(줄) 경계를 검증까지 보존하고 여러 항목을 잇는 인용을 막는다
+IR_LINE_PROMPTS = ("draft_v3_1", "draft_v3_2")
 V3_BASE_EXTRA = 200  # IR 청크를 빼고도 기존 상위 k개를 그대로 얻도록 더 가져오는 후보 수(IR 청크 수보다 크게)
 
 
@@ -327,7 +328,7 @@ def render(state: DraftState, deps: Deps) -> DraftState:
     return {"report": report, "output": output, "output_md": md}
 
 
-_IR_FIELDS = frozenset({"ir_quarter", "ir_page", "ir_label"})
+_IR_FIELDS = frozenset({"ir_quarter", "ir_page", "ir_label", "ir_section"})
 
 
 def _chunk_record_exclude(chunk: RetrievedChunk) -> set[str]:

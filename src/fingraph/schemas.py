@@ -136,6 +136,8 @@ class RetrievedChunk(_Frozen):
     ir_quarter: str | None = None
     ir_page: int | None = None
     ir_label: Literal["원인", "전망"] | None = None
+    # 선택 항목(2026-12-23, draft_v3.2): IR발표자료 슬라이드 사업부·섹션 제목. 없거나 열이 없는 DB면 None
+    ir_section: str | None = None
 
 
 class KGEdge(_Frozen):

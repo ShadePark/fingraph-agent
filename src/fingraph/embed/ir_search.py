@@ -17,8 +17,11 @@ from fingraph.schemas import RetrievedChunk
 
 MAX_IR_SLOTS = 2
 
+# ir_section(draft_v3.2 선택 열)은 to_jsonb로 읽는다. 열이 없는 DB(fingraph_v3·fingraph_v3_1)에서는 NULL이 되어
+# 같은 SQL이 그대로 돈다.
 IR_CAUSE_SEARCH = """
-SELECT chunk_id, doc_id, source_type, doc_name, doc_date, corp_code, text, is_synthetic, ir_quarter, ir_page, ir_label
+SELECT chunk_id, doc_id, source_type, doc_name, doc_date, corp_code, text, is_synthetic, ir_quarter, ir_page, ir_label,
+       to_jsonb(chunks) ->> 'ir_section' AS ir_section
 FROM chunks
 WHERE source_type = 'ir' AND ir_label = '원인' AND corp_code = %(corp_code)s AND ir_quarter = %(quarter)s
   AND doc_date <= %(as_of)s AND embedding IS NOT NULL

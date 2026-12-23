@@ -95,3 +95,25 @@ def test_ir_chunk_fields_are_optional_and_non_ir_records_keep_old_shape():
     assert set(record) == {"chunk_id", "doc_id", "source_type", "doc_name", "doc_date", "corp_code", "is_synthetic"}
     sql = (Path(__file__).parents[1] / "src" / "fingraph" / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "'dart', 'concall', 'memo', 'ir'" in sql and "chunks_ir_meta_check" in sql
+
+
+def test_ir_section_is_optional_nullable_and_left_out_of_non_ir_records():
+    # 2026-12-23 계약 변경(draft_v3.2): RetrievedChunk.ir_section 선택 필드와 chunks.ir_section nullable 열.
+    from datetime import date
+
+    from fingraph.agent.nodes import _chunk_record_exclude
+
+    base = {"chunk_id": 1, "doc_id": "IR_005930_3Q26_deck", "source_type": "ir", "doc_name": "p.7",
+            "doc_date": date(2026, 10, 29), "corp_code": "00126380", "text": "t", "is_synthetic": False,
+            "ir_quarter": "3Q26", "ir_page": 7, "ir_label": "원인"}  # fmt: skip
+    assert RetrievedChunk.model_validate(base).ir_section is None  # 열이 없는 DB(fingraph_v3·v3_1)의 행
+    ir = RetrievedChunk.model_validate({**base, "ir_section": "메모리"})
+    assert ir.model_dump(mode="json", exclude=_chunk_record_exclude(ir))["ir_section"] == "메모리"
+    dart = RetrievedChunk.model_validate({**base, "source_type": "dart", "doc_id": "20261028800036",
+                                          "ir_quarter": None, "ir_page": None, "ir_label": None})  # fmt: skip
+    assert "ir_section" not in dart.model_dump(mode="json", exclude=_chunk_record_exclude(dart))
+    root = Path(__file__).parents[1] / "src" / "fingraph" / "db"
+    assert "ir_section   TEXT," in (root / "schema.sql").read_text(encoding="utf-8")
+    assert "ADD COLUMN IF NOT EXISTS ir_section TEXT" in (root / "migrations" / "002_ir_section.sql").read_text(
+        encoding="utf-8"
+    )

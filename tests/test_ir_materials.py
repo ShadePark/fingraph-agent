@@ -57,8 +57,8 @@ def _build_minimal_pdf(content_stream: bytes, cmap_stream: bytes) -> bytes:
 
 def test_manifest_covers_all_five_companies_and_holdout_on_official_hosts():
     rows = load_manifest()
-    assert len(rows) == 52
-    eval_keys = {(r.company, r.quarter, r.doc_type) for r in rows if r.eval_question_id != "holdout"}
+    assert len(rows) == 60
+    eval_keys = {(r.company, r.quarter, r.doc_type) for r in rows if not r.eval_question_id.startswith("holdout")}
     expected_eval = {
         (company, quarter, doc_type)
         for company in ("삼성전자", "SK하이닉스", "한미반도체", "원익IPS", "동진쎄미켐")
@@ -74,6 +74,14 @@ def test_manifest_covers_all_five_companies_and_holdout_on_official_hosts():
         for doc_type in ("보도자료", "IR발표자료")
     }
     assert holdout_keys == expected_holdout
+    # draft_v3.2 holdout_2024(규칙 고정 뒤 수집, docs/draft_v3_2_rules.md 4장)
+    holdout_2024 = {(r.company, r.quarter, r.doc_type) for r in rows if r.eval_question_id == "holdout_2024"}
+    assert holdout_2024 == {
+        (company, quarter, doc_type)
+        for company in ("삼성전자", "SK하이닉스")
+        for quarter in ("3Q24", "4Q24")
+        for doc_type in ("보도자료", "IR발표자료")
+    }
     for row in rows:
         assert urlparse(row.source_url).netloc in OFFICIAL_HOSTS
 
@@ -83,9 +91,9 @@ def test_manifest_usability_matches_eval_set_as_of():
     rows = load_manifest()
     unusable = []
     for row in rows:
-        if row.eval_question_id == "holdout":
+        if row.eval_question_id.startswith("holdout"):  # holdout, holdout_2024
             assert row.eval_as_of == ""
-            assert row.usability == "holdout"
+            assert row.usability == row.eval_question_id
             continue
         qid, as_of = cutoffs[(row.stock_code, row.quarter)]
         assert row.eval_question_id == qid

@@ -85,3 +85,15 @@
 - 원인: IR 청크 940(삼성전자 3Q26 IR발표자료 p.7)의 한 항목이 PDF 기호 글꼴 화살표 글머리표 U+F0D8(사용자 정의 영역, 화면에 안 보임)로 시작했다. 모델 quote에는 이 문자가 빠져 본문의 연속 구절이 되지 못했다. 적재기의 `_BULLET`은 `•·▪➢-`만 지웠다. `fingraph_v3` IR 청크 중 U+F0D8이 든 것은 3개였고, 같은 quote는 두 항목에 걸쳐 있기도 했다.
 - 해결: `src/fingraph/ingest/ir_chunks.py`의 `_BULLET`에 U+F000~F0FF와 흔한 도형 글머리표를 넣고, 여러 항목을 잇는 IR 인용은 draft_v3_1에서 인용 오류로 막았다(docs/draft_v3_1_rules.md 3·4장, 이 커밋). `fingraph_v3`은 보존하고 `fingraph_v3_1`에 다시 적재한다.
 - 결과: 단위 테스트(U+F0D8 제거, 항목 경계 인용 차단) 통과, unit 436 passed, integration 26 passed. 평가 결과는 미측정.
+
+### 2026-12-23 draft_v3.2 전망 페이지 비율 규칙이 삼성전자 IR 원인 줄을 통째로 지움 (Phase 5)
+- 문제: "서술 줄의 절반 이상이 전망 표현이면 쪽 전체를 전망" 규칙을 넣자 `test_ir_pdf_classification_separates_causes_from_outlook_and_skips_disclaimer`가 `assert len(summary.change_reasons) == 1` → `0 == 1`로 실패했다.
+- 원인: 삼성전자 IR 쪽 구성(경영실적 원인 1줄 + "전망" 제목 + 전망 1줄)에서 제목 아래 전망 줄까지 세어 1/2 = 50%가 되었다. 그 결과 쪽 전체가 전망으로 바뀌었다. 제목 아래 줄은 원래 제목 때문에 전망으로 분류되므로 중복으로 센 것이다.
+- 해결: 비율은 첫 전망 제목 앞의 서술 줄만 센다(`_is_outlook_page_v32`, docs/draft_v3_2_rules.md 3장 해석, f574913). 제목 판별은 `_is_outlook_heading` 하나로 합쳤다.
+- 결과: unit 471 passed, integration 28 passed. 20문항 IR 자료 추출에서 삼성전자 원인 항목 56 → 56으로, 이 규칙이 지운 원인은 0개다.
+
+### 2026-12-23 manifest에 holdout_2024 행을 더하자 manifest 테스트 2건 실패 (Phase 5)
+- 문제: 20문항 결과 커밋 전 pytest가 `2 failed, 469 passed`였다. 실패 내용은 `assert len(rows) == 52` → `60 == 52`, `KeyError: ('005930', '3Q24')`였다. 출력 끝줄만 본 명령이 종료 코드를 가려 그대로 커밋됐다(973fdc8·8ea33a3 본문의 테스트 결과가 틀림).
+- 원인: `tests/test_ir_materials.py`가 manifest 행 수와 holdout 집합(`eval_question_id == "holdout"`)을 고정하고 있었다. 새 태그 `holdout_2024` 행은 정답지 문항으로 취급돼 `load_eval_cutoffs`에서 찾지 못했다.
+- 해결: 테스트에 holdout_2024 집합(두 회사 × 3Q24·4Q24 × 2종)과 `holdout*` 태그 처리를 반영했다(41efc6e). 추출·적재·평가 코드는 바꾸지 않았다.
+- 결과: unit 471 passed.

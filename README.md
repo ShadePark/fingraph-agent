@@ -113,6 +113,11 @@ flowchart LR
 - 지운 문장 수는 최종 초안 기준입니다. 중간 시도에서 지운 문장은 저장하지 않아 세지 못했습니다(Verifier 탐지 5 / 보정 3).
 - 결과 파일: `eval/results/fingraph_bedrock_draft_v2.jsonl` (`python eval/run_eval.py --pipeline fingraph --provider bedrock --prompt draft_v2`, 추정치 비교는 평가에서 항상 끔).
 
+### 후속 실험 (서비스 미반영)
+- [`feat/draft-v3`](https://github.com/ShadePark/fingraph-agent/tree/feat/draft-v3) 브랜치(main 미병합)에서 당분기 회사 IR 자료의 원인 문장을 원문 그대로 Key에 인용하는 `draft_v3.2`를 같은 20문항과, 규칙 고정 뒤 처음 쓴 2024년 분기(holdout 4문항)로 1회씩 실험했습니다. 같은 20문항을 보고 고친 실험이라 독립 시험이 아니며, 서비스 기본값은 `draft_v2` 그대로입니다.
+- 수치 정확도 20/20을 유지했고, 원인을 쓴 11건 모두 원문에 없는 원인은 없었습니다. 작성자 직접 판정 원인 맞음은 IR 자료가 있는 8문항 중 6/8(Q14 사업부 표시 누락, Q17 연간 설명 혼동), 2024 holdout 2/4(H2402 기간 불일치, H2403 원인 미기재)입니다.
+- 원인을 쓰지 못한 나머지 12문항(한미반도체·원익IPS·동진쎄미켐)은 기준일 안에 원인 설명이 있는 공식 IR 자료를 확보하지 못했습니다. 상세 결과와 한계: [`docs/draft_v3_2_results.md`](https://github.com/ShadePark/fingraph-agent/blob/feat/draft-v3/docs/draft_v3_2_results.md)
+
 ### 평가 범위 및 테스트 데이터 메모
 - **평가 범위:** 한미반도체(`042700`)는 잠정실적 공시에 지배순이익 행이 없어 평가 문항에서 순이익을 제외합니다(4분기 잠정실적이 모두 있는 장비 후보 제약). 한미반도체 `1Q26`은 잠정실적과 분기보고서가 같은 날(`2026-05-15`) 접수돼 `as_of` 기본값에서 확정값이 나오며, 이 문항도 매출·영업이익만 평가합니다.
 - **2-hop 정답셋:** KG 적재가 먼저 커밋된 뒤 메모 원문(가상 메모 3건)만 보고 손으로 작성했습니다(추출 결과·KG 미참조). 시스템과 정답을 같은 팀이 만든 점은 평가의 한계입니다([`docs/eval_io.md`](docs/eval_io.md) 6절).
